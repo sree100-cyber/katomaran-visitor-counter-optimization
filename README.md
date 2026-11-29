@@ -1,153 +1,176 @@
-# Visitor Counter
+# Visitor Counter — CPU-Optimized Face Analytics
 
-Counts unique visitors in a video file or a live RTSP stream by their faces, and logs when each one enters and leaves.
+Counts unique visitors in a video file or live RTSP stream by face recognition, and records every **entry** and **exit** with bounding boxes, face crops, SQLite WAL persistence, and structured `events.jsonl` logs — running **100% on CPU** using the original unmodified ONNX weights.
 
-Each frame goes through: face detection (YOLOv8n-face, with 5 landmarks) → IoU tracking → ArcFace embedding (InsightFace `w600k_mbf`) → matching against known faces, or registering a new one → entry and exit events. Everything runs on the CPU with ONNX Runtime and OpenCV.
+> ### Quick Access for Reviewers
+> - **Live Deployed Dashboard:** https://dashboard-production-aa21b723.up.railway.app/#event-history
+> - **Login Credentials (HTTP Basic Auth):** Username `judge` · Password `katomaran2026`
+> - **Health Check Endpoint:** https://dashboard-production-aa21b723.up.railway.app/healthz (`200 OK`, unauthenticated)
+> - **Pre-generated Sample Outputs:** [sample_output/](sample_output/) (`events.jsonl`, `events.log`, `visitors.db`, `metrics.json`, and 18 entry/exit face crops)
+> - **Full Benchmark Report:** [RESULTS.md](RESULTS.md) (**3.69x–5.12x** CPU speedup locally, **37.74 FPS** on Railway, **100% baseline event parity**)
 
-## System Architecture
+---
+
+## Key Results at a Glance
+
+Measured end-to-end via `eval.py` on a 4-core CPU-only laptop (`Intel Core i5-8365U @ 1.60 GHz`, no GPU) with unchanged ONNX model weights:
+
+| Benchmark Video | Baseline FPS → Final FPS | Speedup | Latency p50 | Peak RAM | Baseline Event Parity |
+|---|---:|---:|---:|---:|---|
+| `record_20250620_190324.mp4` (2688×1520) | `4.37` → **`22.38 fps`** | **5.12x** | `12.25 s` → **`326.7 ms`** (-97.3%) | `860` → **`365 MB`** (-57.6%) | **6/6 events (3/3 visitors, exact)** |
+| `record_20250620_184807.mp4` (2688×1520) | `4.61` → **`20.30 fps`** | **4.40x** | `10.49 s` → **`334.6 ms`** (-96.8%) | `856` → **`369 MB`** (-56.9%) | **18/18 events (9/9 visitors, exact)** |
+| `video_sample1.mp4` (3840×2160 4K) | `5.49` → **`20.27 fps`** | **3.69x** | `8.67 s` → **`355.1 ms`** (-95.9%) | `1603` → **`557 MB`** (-65.3%) | **12/12 events (6/6 visitors, exact)** |
+
+On the **live Railway deployment** (`record_20250620_184807.mp4`), the pipeline processed all `1502` frames in `39.8 s` (**37.74 fps**, faster than 25.03 fps real-time), `176.0 ms` p50 latency, `345.3 MB` peak RAM, recording `9` visitors and `18` entry/exit events.
+
+See [RESULTS.md](RESULTS.md) for the full bottleneck breakdown, threading comparison (`1x4` vs `2x2` vs `3x2` vs `4x1`), ablation study, crash recovery, and RTSP reconnect results.
+
+---
+
+## Live Public Demo (Railway)
+
+You can inspect the system directly in your browser without installing anything:
+
+1. Open **https://dashboard-production-aa21b723.up.railway.app/#event-history**
+2. Sign in when prompted:
+   - **Username:** `judge`
+   - **Password:** `katomaran2026`
+3. Inspect the pre-loaded `record_20250620_184807.mp4` run (`9` visitors, `18` events, face crop gallery, event-time video bounding boxes, and performance metrics), or upload another video to run live CPU inference.
+
+> **Deployment Note:** Runs and uploads on Railway use container storage unless a Railway Volume is attached at `/data` (`DASHBOARD_OUT_DIR=/data/out`, `DASHBOARD_UPLOAD_DIR=/data/uploads`). This deployment is strictly for non-commercial hackathon demonstration and evaluation per the model licenses below.
+
+---
+
+## How the Pipeline Works
+
+Every frame flows through five stages on CPU using ONNX Runtime and OpenCV:
 
 ```
 Video/RTSP Source (cap.grab skip optimization / LiveSource latest-frame reader)
    │
    ▼  Prefetcher (depth = 2) + DetectorPool (2 parallel YOLO workers × 2 ORT intra threads)
 Pipeline.process(frame, video_time_s, prefetched_dets)  [strict FIFO frame order]
-   ├── YOLOv8n-face Forward + Conditional Smart-Mirror Fallback (INTER_AREA @ 640px)
-   ├── IoU Tracker (np.where vectorized association, track lifetime in video seconds)
-   ├── Quality Gate & Alignment (fast pre_quality check → Umeyama 5-pt warpAffine → sharpness check)
-   ├── ArcFace Embedder & Gallery (confident-track embed caching with proximity guard, bounded gallery)
-   └── Visit State Machine (entry on registration/recognition, exit after exit_grace_s)
+   ├── 1. Face Detection      YOLOv8n-face + Conditional Smart-Mirror Fallback (INTER_AREA @ 640px)
+   ├── 2. IoU Tracking        Vectorized association with video-timestamp track aging
+   ├── 3. Quality & Align     Fast pre_quality gate → Umeyama 5-point warpAffine → sharpness check
+   ├── 4. Recognition         ArcFace (w600k_mbf) + confident-track embed caching + bounded gallery
+   └── 5. Visit State Machine Entry on registration/recognition, exit after exit_grace_s
    │
    ▼
-Store (atomic crop write → events.log → SQLite WAL commit → fsync events.jsonl + crash reconciliation)
+Crash-Safe Store (atomic JPEG crops → events.log → SQLite WAL commit → fsync events.jsonl)
 ```
 
-## Requirements & Test Environment
+---
 
-Tested on a CPU-only laptop without a GPU:
-- **CPU:** Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz (4 physical cores, 8 logical cores)
-- **RAM:** 15.75 GB (~16 GB)
-- **OS:** Windows 10/11 (`Windows-10-10.0.26300-SP0`)
-- **Python:** 3.11 or 3.12 (tested on Python 3.11.15)
-- **Dependencies:** `numpy==2.3.5`, `onnx==1.23.2`, `onnxruntime==1.31.1`, `opencv-python-headless==4.14.0.94`, `psutil==7.2.2`, `pytest==9.1.1`
+## Local Setup & Run Commands
 
-## Setup
+### 1. Environment & Dependencies
+
+Tested on Windows 10/11 (`i5-8365U`, 4 cores / 8 threads, 16 GB RAM) and Linux containers (Python 3.11 / 3.12):
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-python scripts/download_models.py    # downloads into models/ and checks sha256
+python scripts/download_models.py    # verifies SHA-256 of models/ weights (or downloads if missing)
 ```
 
-## Dataset Setup
+Pinned dependencies ([requirements.txt](requirements.txt)): `numpy==2.3.5`, `onnx==1.23.2`, `onnxruntime==1.31.1`, `opencv-python-headless==4.14.0.94`, `psutil==7.2.2`, `pytest==9.1.1`.
 
-Open https://drive.google.com/drive/folders/1ItGjsE9Txn2nJzQ8VAMUNOMkwaDMzCw8 and download the 23 videos in its **Video Datasets** folder (22 `record_20250620_*.mp4` 2688×1520@25fps recordings and `video_sample1.mp4` 3840×2160@29.97fps) into `data/` (or another local folder). Video files are git-ignored.
+### 2. Models (Unmodified Original Weights)
 
-## Models
-
-Original model weights are preserved unchanged (no weight replacement or external model substitution):
-- `models/yolov8n-face.onnx`: YOLOv8n-face by derronqi (GPL-3.0), exported with dynamic height/width via `scripts/download_models.py` (SHA-256 verified on download).
+Both model files are included in `models/` with original weights preserved:
+- `models/yolov8n-face.onnx`: YOLOv8n-face by derronqi (GPL-3.0), exported with dynamic height/width via `scripts/download_models.py` (SHA-256 verified).
 - `models/w600k_mbf.onnx`: ArcFace MobileFaceNet from InsightFace `buffalo_s` (SHA-256 `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f`, non-commercial research license).
 
-## Run
+### 3. Dataset Setup
+
+Download the 23 test videos (**Video Datasets** folder — 22 `record_20250620_*.mp4` 2688×1520@25fps clips and `video_sample1.mp4` 3840×2160@29.97fps) from Google Drive:  
+https://drive.google.com/drive/folders/1ItGjsE9Txn2nJzQ8VAMUNOMkwaDMzCw8  
+Place them in `data/` (git-ignored).
+
+### 4. Run Visitor Counting (`run.py`)
 
 ```bash
 python run.py --source data/record_20250620_190324.mp4 --config config.json --out out/
 ```
 
-`--source` takes a video file or an `rtsp://` URL; `--out` is the output directory.
+- `--source` accepts a video file path or an `rtsp://` live stream URL.
+- **Files:** processes to completion and exits with code `0`.
+- **RTSP streams:** runs until `Ctrl+C` or `SIGTERM`, automatically reconnects on drop, flushes pending events, and writes `metrics.json`.
+- **Returning visitors:** running again into an existing `--out` directory reloads `visitors.db` so returning visitors keep their original `face_id`.
 
-- A file is processed to the end, then the program exits with code 0.
-- A live stream runs until Ctrl+C or SIGTERM.
-- If a live stream drops, it is reconnected.
-- Ctrl+C or SIGTERM stops cleanly at any time: pending events are written and `metrics.json` is saved.
-- Running again into an existing output directory continues it: known faces are loaded from `visitors.db`, so a returning visitor keeps their `face_id`.
-
-Speed figures for each run (FPS and per-frame latency) are written to `out/metrics.json`, described below.
-
-## Local Dashboard
-
-Start the dashboard from the project directory with the project's virtual environment activated:
-
-```powershell
-python dashboard.py
-```
-
-Open `http://127.0.0.1:8000`. The dashboard runs locally, accepts MP4, MOV, AVI, MKV, WEBM, and M4V uploads up to 2 GB, and starts the unchanged `run.py` pipeline with the existing `config.json`. Each upload gets its own folder under `out/dashboard-<run-id>/`; uploaded source videos are kept in the ignored `uploads/` folder so they can be previewed alongside the results.
-
-The overview reads visitor counts, occupancy, event history, and crop paths from the run's `events.jsonl`, and performance values from `metrics.json`. The dashboard samples peak resident memory while the pipeline runs and adds `peak_ram_mb` to that run's metrics file. Video overlays show the bounding boxes and visitor IDs recorded at entry and exit events; the pipeline does not export continuous per-frame detections. Earlier output folders can be selected from the run picker.
-
-The event JSONL format, SQLite schema, detector/tracker/recognition logic, and `config.json` are unchanged. Stop the local server with Ctrl+C.
-
-## Public Deployment (Docker + Caddy)
-
-For a public deployment, use an Ubuntu 24.04 x86-64 VM with Docker Compose, a domain name, and a persistent disk. A starting size of 4 vCPU, 8 GB RAM, and 50 GB disk gives the CPU pipeline room to process video while retaining uploads and results. The dashboard handles face crops and source videos, so keep it behind HTTPS and authentication; do not publish port 8000 directly.
-
-1. Install Docker Engine and the Compose plugin on the VM. Point the domain's DNS A record to the VM and allow inbound TCP ports 80/443 (plus SSH restricted to your IP) in the cloud firewall.
-2. Copy or clone this project onto the VM. Copy `.env.example` to `.env`, then set `DOMAIN`, `ACME_EMAIL`, and a unique `DASHBOARD_USER`.
-3. Generate a password hash. Caddy reads the password without echoing it when attached to a terminal:
-   ```sh
-   docker run --rm -it caddy:2 caddy hash-password
-   ```
-   Paste the resulting hash into `DASHBOARD_PASSWORD_HASH` in `.env`. Keep `.env` private; it is ignored by Git.
-4. Start and check the deployment:
-   ```sh
-   docker compose config
-   docker compose up -d --build
-   docker compose ps
-   docker compose logs -f app caddy
-   ```
-   Once DNS resolves and ports 80/443 are reachable, Caddy obtains and renews the HTTPS certificate. Sign in with the configured dashboard username and password at `https://<DOMAIN>`.
-
-The image includes the repository-pinned ONNX model weights (`models/`) and installs the pinned Python dependencies (`scripts/download_models.py` stays available as a SHA-256 presence check). Docker named volumes retain `out/`, uploaded videos, and Caddy certificates across container updates. Back up the `visitor_output` and `visitor_uploads` volumes; `docker compose down` preserves them, while `docker compose down -v` deletes them. `DASHBOARD_HOST`, `DASHBOARD_PORT` (and `PORT`), `DASHBOARD_OUT_DIR`, and `DASHBOARD_UPLOAD_DIR` are configurable for container/PaaS use; the normal local default remains `127.0.0.1:8000`.
-
-### Live Public Demo (Railway)
-
-- **Dashboard URL:** https://dashboard-production-aa21b723.up.railway.app/#event-history
-- **Health endpoint:** https://dashboard-production-aa21b723.up.railway.app/healthz (`200 OK`, unauthenticated)
-- **Evaluator credentials (HTTP Basic Auth):** username `judge`, password `katomaran2026`
-- **Pre-loaded sample run:** `record_20250620_184807.mp4` (`1502` frames processed in `39.8 s` at `37.74 fps` CPU, `9` unique visitors, `18` entry/exit events, `345.3 MB` peak RAM). The deployment is intended solely for non-commercial hackathon demonstration and evaluation per the model licenses below.
-
-### Managed Container PaaS (e.g. Railway / Render) or Authenticated Tunnel
-
-If deploying [Dockerfile](Dockerfile) directly on a managed platform without Caddy (`compose.yaml`):
-1. Provide a persistent volume (for example mounted at `/data`) and set `DASHBOARD_OUT_DIR=/data/out` and `DASHBOARD_UPLOAD_DIR=/data/uploads`.
-2. Set `DASHBOARD_USER` and `DASHBOARD_PASSWORD` so built-in HTTP Basic Auth protects all routes while `/healthz` stays open for platform health checks (`$PORT` is respected automatically).
-3. Allocate at least **4 vCPU / 4–8 GB RAM** for smooth high-resolution CPU inference. Note that Cloudflare Quick Tunnels (`cloudflared tunnel --url http://127.0.0.1:8000`, recommended only alongside `--auth-password`) enforce a 100 MB per-upload proxy limit on free tiers.
-
-## Scorecard (`eval.py`)
+### 5. Run Evaluation Scorecard (`eval.py`)
 
 ```bash
 python eval.py --source data/record_20250620_190324.mp4 --config config.json --out out/
 ```
 
-`eval.py` deletes earlier results in `--out`, runs `run.py` on the video as a separate process, measures it from outside, and prints the scorecard (also saved as `out/scorecard.json`):
-
-| Row | What it reports |
-| --- | --- |
-| Speed | Frames per second, as a multiple of real time, and the first and last tenth of the run (a pipeline that slows down as it runs shows here). With `--baseline`, the speedup over the baseline. |
-| Latency | Per frame, from read to processed: typical (p50), p95 and worst case. |
-| CPU | CPU-seconds used, and the average number of cores busy. |
-| Memory | Peak resident memory, and growth from early in the run to the end. |
-| Output check | Every entry has an exit, and every event has its face crop (present and decodable), its database row and its `events.log` line. With `--baseline`, whether the events still match the baseline's. |
-
-Options:
-
-- `--save-baseline baseline.json` saves this scorecard and its events. Run it once on the unmodified code, then compare every later run with `--baseline baseline.json`: it shows the speedup and whether your changes altered the output.
-- `--repeat N` plays the video N times back to back in one run, to see a longer run (needs `ffmpeg` on `PATH`).
-- `--kill-after S` waits S seconds, then kills the run without warning the moment it next writes to its database, reruns into the same `--out` to the end, then checks the output: a crash must not leave broken or inconsistent output.
-
-For example, to verify speedup against the saved baseline scorecards in this repository:
+Compare directly against a saved baseline scorecard (`baseline.json`, `baseline_184807.json`, `baseline_sample1.json`):
 
 ```bash
 python eval.py --source data/record_20250620_190324.mp4 --config config.json --out out/ --baseline baseline.json
 ```
 
-See [RESULTS.md](RESULTS.md) for the `1x4` vs `2x2` vs `3x2` vs `4x1` benchmark study and full baseline vs. final scorecards (`3.69x–5.12x` speedup, `95.9%–97.3%` lower p50 latency, `56.9%–65.3%` peak RAM reduction, 100% exact baseline event parity).
+Useful `eval.py` flags:
+- `--save-baseline <file.json>` — saves a reference scorecard and exact event trace.
+- `--repeat N` — repeats a video back-to-back N times to test long-run memory stability (requires `ffmpeg` on `PATH`).
+- `--kill-after S` — abruptly kills `run.py` mid-database write after S seconds, restarts into `--out`, and verifies crash recovery consistency.
 
-## Configuration (`config.json`)
+| Scorecard Metric | What `eval.py` Measures |
+|---|---|
+| Speed | Overall FPS, real-time ratio, first-tenth vs last-tenth FPS, and speedup vs `--baseline`. |
+| Latency | Per-frame read-to-complete latency (`p50`, `p95`, and `max`). |
+| CPU | Total CPU-seconds consumed and average active cores. |
+| Memory | Peak resident memory (RSS) and MB/min growth across the run. |
+| Output check | Entry/exit pairing, decodable face crop JPEGs, SQLite rows, `events.log` lines, and exact baseline event matching. |
 
-Final frozen `config.json`:
+### 6. Run the Web Dashboard Locally (`dashboard.py`)
+
+```powershell
+python dashboard.py
+```
+
+Open `http://127.0.0.1:8000` to upload videos (`MP4`, `MOV`, `AVI`, `MKV`, `WEBM`, `M4V` up to 2 GB), inspect visitor cards, filter event history, view bounding boxes on video playback, and monitor live CPU/RAM metrics. Run dashboard unit tests with `pytest tests/test_dashboard.py -v`.
+
+---
+
+## Sample Output & Required Schema
+
+A clean pre-generated sample output from `record_20250620_184807.mp4` is committed under **[sample_output/](sample_output/)**:
+
+```
+events.jsonl                                   # 18 JSONL records (exact 5-field schema)
+events.log                                     # Human-readable log: tracking, recognition, entry, exit
+visitors.db                                    # SQLite database: 9 unique faces, 18 events
+metrics.json                                   # Run speed and per-frame latency telemetry
+logs/entries/YYYY-MM-DD/<face_id>_entry_<t>.jpg
+logs/exits/YYYY-MM-DD/<face_id>_exit_<t>.jpg
+```
+
+### `events.jsonl` Schema (Unchanged)
+
+```json
+{"face_id": 1, "event": "entry", "video_time_s": 12.62, "bbox": [665, 0, 706, 37], "crop": "logs/entries/2026-11-29/1_entry_12.62.jpg"}
+```
+
+- `face_id` (`int`): Unique visitor ID, persistent across revisits and reruns in the same `--out`.
+- `event` (`"entry" | "exit"`): Timestamped when first seen (`entry`) or last seen (`exit`).
+- `video_time_s` (`float`): Stream timestamp in seconds from start.
+- `bbox` (`[x1, y1, x2, y2]`): Bounding box in source-frame pixels.
+- `crop` (`str`): Relative path to the saved face JPEG under `--out`.
+
+### `visitors.db` Schema (SQLite WAL Mode)
+
+```sql
+faces(face_id INTEGER PRIMARY KEY, created_video_s REAL, created_at TEXT, embedding BLOB)
+events(id INTEGER PRIMARY KEY, face_id INTEGER, event TEXT, video_time_s REAL,
+       x1 INTEGER, y1 INTEGER, x2 INTEGER, y2 INTEGER, crop TEXT, created_at TEXT)
+```
+
+---
+
+## Final Frozen Configuration (`config.json`)
 
 ```json
 {
@@ -169,110 +192,89 @@ Final frozen `config.json`:
 }
 ```
 
-| Key | Meaning |
-| --- | --- |
-| `detection_frame_skip` | Run detection on every N-th frame (1 = every frame; `2` balances speed without dropping fast visitors). |
-| `det_input_size` | Detector input size in pixels; a multiple of 32 (`640` preserves `32–45 px` distant faces). |
-| `det_conf` | Minimum detector confidence (`0.5`). |
-| `min_face_px` | Faces whose shorter side is smaller than this are ignored (`32`). |
-| `track_max_age_s` | Seconds a track is kept without a matching detection (`1.0`). |
-| `match_threshold` | Cosine similarity at or above which a face matches a known visitor (`0.4`). |
-| `registration_min_quality` | Crop quality threshold (`0.5`, lowest of detector score, face size, sharpness and frontalness). |
-| `exit_grace_s` | Grace period for exits, in seconds (`2.0`). |
-| `num_threads` | CPU thread base (`0` = auto-detect logical/physical core counts). |
-| `det_workers` | Parallel stateless YOLO detector sessions (`2` yields fastest overall throughput on 4 physical cores while preserving strict FIFO ordering; set to `1` for lowest RAM/latency). |
-| `det_intra_threads` | ONNX Runtime `intra_op_num_threads` per detector worker (`2` for `2x2` alignment on 4 physical cores). |
-| `models` | Paths to the detector and recogniser ONNX files, relative to `config.json`. |
+| Parameter | Value | Role |
+|---|---:|---|
+| `det_workers` | `2` | Parallel stateless YOLO worker sessions (keeps strict FIFO frame ordering; set to `1` for minimal RAM/latency). |
+| `det_intra_threads` | `2` | ONNX Runtime intra-op threads per detector worker (`2 × 2 = 4` aligned to physical CPU cores). |
+| `num_threads` | `0` | Auto-detect CPU thread count when `det_workers=1`. |
+| `detection_frame_skip` | `2` | Run detector every 2nd frame using `cap.grab()` decode skipping in between. |
+| `det_input_size` | `640` | Detector letterbox input size (`640px` preserves `32–45 px` distant faces). |
+| `det_conf` / `min_face_px` | `0.5` / `32` | Minimum detection confidence and minimum face size in pixels. |
+| `track_max_age_s` / `exit_grace_s` | `1.0` / `2.0` | Track timeout and exit grace period in video seconds. |
+| `registration_min_quality` / `match_threshold` | `0.5` / `0.4` | Minimum registration quality and ArcFace cosine similarity match threshold. |
 
-## Output (`--out` directory)
+---
 
-```
-events.jsonl            one JSON object per event
-events.log              human-readable log: tracking, embedding, recognition, registration, entry, exit
-visitors.db             SQLite (WAL mode): faces and events
-metrics.json            speed figures, written at shutdown
-logs/entries/YYYY-MM-DD/<face_id>_entry_<video_time_s>.jpg
-logs/exits/YYYY-MM-DD/<face_id>_exit_<video_time_s>.jpg
-```
+## Self-Hosting Options (Docker + Caddy or PaaS)
 
-A clean pre-generated sample snapshot from `record_20250620_184807.mp4` (`9` visitors, `18` entry/exit events, `events.jsonl`, `events.log`, `visitors.db`, `metrics.json`, and all 18 face crops) is included in [sample_output/](sample_output/) so reviewers can inspect outputs immediately before running `run.py`.
+### Docker Compose + Caddy HTTPS (Production VM)
 
-`events.jsonl`:
+Deploy on an x86-64 Ubuntu 24.04 VM (recommended: 4 vCPU, 8 GB RAM, 50 GB disk):
 
-```json
-{"face_id": 7, "event": "entry", "video_time_s": 12.48, "bbox": [412, 188, 498, 290], "crop": "logs/entries/2026-12-01/7_entry_12.48.jpg"}
-```
-
-- `face_id`: the visitor's id, the same across visits and reruns into the same output directory.
-- `event`: `entry` or `exit`. Each visit has one of each; visits still open when a live stream is stopped have no exit.
-- `video_time_s`: seconds from the start of the source, from the stream's timestamps. An entry is stamped when the face is first seen, an exit when it was last seen.
-- `bbox`: `[x1, y1, x2, y2]` in source-frame pixels.
-- `crop`: the saved face image, relative to the output directory.
-
-`visitors.db`:
-
-```sql
-faces(face_id INTEGER PRIMARY KEY, created_video_s REAL, created_at TEXT, embedding BLOB)
-events(id INTEGER PRIMARY KEY, face_id INTEGER, event TEXT, video_time_s REAL,
-       x1 INTEGER, y1 INTEGER, x2 INTEGER, y2 INTEGER, crop TEXT, created_at TEXT)
-```
-
-Unique visitors: `SELECT COUNT(*) FROM faces`. Embeddings are 512 float32 values.
-
-`metrics.json`:
-
-```json
-{"frames_read": 1502, "frames_processed": 1502, "wall_s": 81.73, "fps": 18.38, "latency_ms_p50": 367.0, "latency_ms_p95": 873.3}
-```
-
-Latency is per frame, from when the frame is read to when its processing finishes. `metrics.json` also has `latency_ms_max` (worst frame) and `fps_by_tenth` (throughput over each tenth of the run), which `eval.py` reads.
-
-## Code
-
-```
-run.py                  command line, signals, metrics.json
-eval.py                 the scorecard
-vcount/source.py        video file (cap.grab skip) and live RTSP stream input
-vcount/models.py        model loading and parallel/sequential CPU thread settings
-vcount/detector.py      YOLOv8n-face detector and DetectorPool (session & buffer reuse)
-vcount/align.py         face crops for the recogniser, and fast pre_quality / crop quality
-vcount/recognition.py   ArcFace embeddings and bounded face gallery
-vcount/tracker.py       IoU tracker
-vcount/visits.py        entry and exit logic
-vcount/pipeline.py      ordered parallel forward detection, smart-mirror, embed caching, prefetcher
-vcount/store.py         crash-safe SQLite WAL store, atomic crops, events.jsonl, events.log
-```
-
-## Demo Workflow
-
-1. **Run the pipeline on a busy test recording:**
-   ```bash
-   python run.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/
+1. Copy `.env.example` to `.env`, and set `DOMAIN`, `ACME_EMAIL`, and `DASHBOARD_USER`.
+2. Generate a Caddy password hash:
+   ```sh
+   docker run --rm -it caddy:2 caddy hash-password
    ```
-2. **Inspect the generated outputs:**
-   - Show `out/events.jsonl` (18 entry/exit records for 9 unique visitors matching exact schema).
-   - Open face crops in `out/logs/entries/YYYY-MM-DD/` and `out/logs/exits/YYYY-MM-DD/`.
-   - Query `out/visitors.db` (`SELECT COUNT(*) FROM faces;` and `SELECT face_id, event, video_time_s, crop FROM events;`).
-   - Show `out/events.log` and `out/metrics.json`.
-3. **Run the evaluation scorecard against baseline:**
-   ```bash
-   python eval.py --source "..\Video Datasets\record_20250620_190324.mp4" --config config.json --out out/ --baseline baseline.json
-   ```
-4. **Verify crash recovery & long-run memory stability (optional):**
-   ```bash
-   python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --kill-after 5
-   python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --repeat 3
+   Paste the hash into `DASHBOARD_PASSWORD_HASH` inside `.env`.
+3. Launch behind HTTPS reverse proxy:
+   ```sh
+   docker compose config && docker compose up -d --build
    ```
 
-## Known Assumptions & Limitations
+### Managed PaaS (Railway / Render)
 
-- Detection relies on faces larger than `min_face_px` (`32 px`) and assumes consecutive detections of a moving person within `detection_frame_skip` (`2` frames) maintain `iou >= 0.3`.
-- Full-frame `Store.save_frame()` PNG snapshots were disabled because writing uncompressed full-frame PNGs costs `294–743 ms` per event and is not part of the evaluation schema.
-- Real-time (>25 fps) processing on CPU-only hardware depends on single-thread convolution speed; on a 4-core laptop (`i5-8365U @ 1.60 GHz`), the `2x2` detector pool achieves `19.3–22.6 fps` (`3.7x–5.1x` faster than the `4.4–5.5 fps` baseline) without sacrificing accuracy on `32–45 px` faces.
+Deploy [Dockerfile](Dockerfile) directly with environment variables:
+- `DASHBOARD_HOST=0.0.0.0` (container `$PORT` is picked up automatically)
+- `DASHBOARD_USER` and `DASHBOARD_PASSWORD` to protect routes via HTTP Basic Auth (`/healthz` stays unauthenticated for health checks)
+- Mount a persistent volume at `/data` with `DASHBOARD_OUT_DIR=/data/out` and `DASHBOARD_UPLOAD_DIR=/data/uploads`
 
-## Model licences
+---
 
-- `w600k_mbf.onnx` (InsightFace `buffalo_s`): InsightFace's pretrained models are available for **non-commercial research purposes only**. See https://github.com/deepinsight/insightface#license.
-- `yolov8n-face.onnx`: YOLOv8-face by derronqi (https://github.com/derronqi/yolov8-face), GPL-3.0, built on Ultralytics YOLOv8 (AGPL-3.0). The ONNX export comes from https://github.com/hpc203/yolov8-face-landmarks-opencv-dnn.
+## Repository Structure
+
+```
+run.py                  CLI pipeline entrypoint, signal handling, metrics.json
+eval.py                 Benchmark harness (--baseline, --repeat, --kill-after)
+dashboard.py            Web UI backend, Basic Auth, /healthz, job runner
+dashboard/              Frontend UI (index.html, app.js, styles.css)
+vcount/source.py        Video file (cap.grab skipping) and RTSP LiveSource reader
+vcount/models.py        ONNX Runtime CPU thread tuning and session builder
+vcount/detector.py      YOLOv8n-face Detector & parallel DetectorPool
+vcount/align.py         Fast pre_quality gate & Umeyama 5-point alignment
+vcount/recognition.py   ArcFace embedder and bounded gallery
+vcount/tracker.py       Vectorized IoU tracker
+vcount/visits.py        Visitor entry/exit state machine
+vcount/pipeline.py      FIFO parallel detector pipeline, smart-mirror, embed cache
+vcount/store.py         Crash-safe SQLite WAL store, atomic crops, events.jsonl/log
+sample_output/          Clean pre-generated sample output snapshot (record_20250620_184807.mp4)
+models/                 Original unmodified ONNX weights
+tests/                  Dashboard unit tests
+```
+
+---
+
+## Demo Verification Workflow
+
+```bash
+# 1. Run optimized pipeline and generate outputs
+python run.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/
+
+# 2. Verify speedup & exact parity vs original baseline
+python eval.py --source "..\Video Datasets\record_20250620_190324.mp4" --config config.json --out out/ --baseline baseline.json
+
+# 3. Verify crash recovery & long-run memory stability
+python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --kill-after 5
+python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --repeat 3
+```
+
+---
+
+## Known Assumptions & Model Licenses
+
+- Faces smaller than `min_face_px` (`32 px`) are ignored, and consecutive detections across `detection_frame_skip` (`2` frames) must overlap by `iou >= 0.3`.
+- Unused full-frame `Store.save_frame()` PNG saves (`294–743 ms` per event) were disabled; face crops and schema outputs remain identical.
+- **`w600k_mbf.onnx` (InsightFace `buffalo_s`):** available for **non-commercial research purposes only** — https://github.com/deepinsight/insightface#license.
+- **`yolov8n-face.onnx`:** YOLOv8n-face by derronqi (GPL-3.0, Ultralytics YOLOv8 AGPL-3.0); ONNX export from https://github.com/hpc203/yolov8-face-landmarks-opencv-dnn.
 
 This project is a part of a hackathon run by https://katomaran.com
