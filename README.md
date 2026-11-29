@@ -101,6 +101,13 @@ For a public deployment, use an Ubuntu 24.04 x86-64 VM with Docker Compose, a do
 
 The image includes the repository-pinned ONNX model weights (`models/`) and installs the pinned Python dependencies (`scripts/download_models.py` stays available as a SHA-256 presence check). Docker named volumes retain `out/`, uploaded videos, and Caddy certificates across container updates. Back up the `visitor_output` and `visitor_uploads` volumes; `docker compose down` preserves them, while `docker compose down -v` deletes them. `DASHBOARD_HOST`, `DASHBOARD_PORT` (and `PORT`), `DASHBOARD_OUT_DIR`, and `DASHBOARD_UPLOAD_DIR` are configurable for container/PaaS use; the normal local default remains `127.0.0.1:8000`.
 
+### Live Public Demo (Railway)
+
+- **Dashboard URL:** https://dashboard-production-aa21b723.up.railway.app/#event-history
+- **Health endpoint:** https://dashboard-production-aa21b723.up.railway.app/healthz (`200 OK`, unauthenticated)
+- **Evaluator credentials (HTTP Basic Auth):** username `judge`, password `katomaran2026`
+- **Pre-loaded sample run:** `record_20250620_184807.mp4` (`1502` frames processed in `39.8 s` at `37.74 fps` CPU, `9` unique visitors, `18` entry/exit events, `345.3 MB` peak RAM). The deployment is intended solely for non-commercial hackathon demonstration and evaluation per the model licenses below.
+
 ### Managed Container PaaS (e.g. Railway / Render) or Authenticated Tunnel
 
 If deploying [Dockerfile](Dockerfile) directly on a managed platform without Caddy (`compose.yaml`):
@@ -187,6 +194,8 @@ metrics.json            speed figures, written at shutdown
 logs/entries/YYYY-MM-DD/<face_id>_entry_<video_time_s>.jpg
 logs/exits/YYYY-MM-DD/<face_id>_exit_<video_time_s>.jpg
 ```
+
+A clean pre-generated sample snapshot from `record_20250620_184807.mp4` (`9` visitors, `18` entry/exit events, `events.jsonl`, `events.log`, `visitors.db`, `metrics.json`, and all 18 face crops) is included in [sample_output/](sample_output/) so reviewers can inspect outputs immediately before running `run.py`.
 
 `events.jsonl`:
 

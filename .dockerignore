@@ -7,6 +7,7 @@ __pycache__/
 !.env.example
 out/
 out_*/
+sample_output/
 uploads/
 data/
 Video Datasets/
