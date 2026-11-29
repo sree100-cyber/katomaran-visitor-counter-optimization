@@ -5,8 +5,8 @@ import time
 import cv2
 
 
-def open_source(src):
-    return LiveSource(src) if "://" in src else VideoSource(src)
+def open_source(src, skip=1):
+    return LiveSource(src) if "://" in src else VideoSource(src, skip=skip)
 
 
 def open_stream(url, timeout_ms=5000):
@@ -15,17 +15,26 @@ def open_stream(url, timeout_ms=5000):
 
 
 class VideoSource:
-    """Reads every frame of a video in order."""
+    """Reads every frame of a video in order, using grab() to skip decoding frames that detection skips."""
 
-    def __init__(self, path):
+    def __init__(self, path, skip=1):
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise RuntimeError(f"cannot open video {path}")
+        self.skip = max(1, int(skip))
         self.frames_read = 0
         self.ended = False
 
     def read(self, timeout=None):
         """(frame, video_time_s, read_time) or None at the end of the file. Video time is the frame's PTS."""
+        if self.skip > 1 and (self.frames_read % self.skip):
+            ok = self.cap.grab()
+            if not ok:
+                self.ended = True
+                return None
+            self.frames_read += 1
+            return None, 0.0, time.perf_counter()
+
         ok, frame = self.cap.read()
         if not ok:
             self.ended = True

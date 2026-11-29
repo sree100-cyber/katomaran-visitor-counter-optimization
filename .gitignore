@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 models/
 out/
+out_*/

@@ -16,7 +16,8 @@ class Embedder:
         out = self.session.run(None, {self.input_name: blob})
         v = out[0][0]
         # Unit length, so the dot product of two embeddings is their cosine similarity.
-        return v / np.linalg.norm(v)
+        norm = np.linalg.norm(v)
+        return v / norm if norm > 0.0 else v
 
 
 class Gallery:
@@ -34,7 +35,7 @@ class Gallery:
         lst = self.embs.setdefault(face_id, [])
         lst.append(emb.astype(np.float32))
         if len(lst) > self.max_per_id:
-            lst = lst[:1] + lst[2:]  # keep the registration embedding, drop the oldest extra
+            del lst[1]  # keep the registration embedding at index 0, drop the oldest extra
         self._matrix = None
 
     def similarity(self, face_id, emb):

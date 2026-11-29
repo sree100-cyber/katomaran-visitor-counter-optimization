@@ -26,11 +26,14 @@ class Store:
         self.out = Path(out_dir)
         self.out.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.out / "visitors.db")
+        # WAL mode avoids full rollback-journal syncs on small inserts; synchronous=NORMAL
+        # keeps committed transactions durable across process crashes.
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
         self._reconcile_jsonl()
         self.jsonl = open(self.out / "events.jsonl", "a", encoding="utf-8")
         self.pending_lines = []
-        self.pending_crops = []
 
         self.log = logging.getLogger(f"vcount.{self.out.resolve()}")
         self.log.setLevel(logging.INFO)
@@ -81,15 +84,29 @@ class Store:
         self.db.commit()
         return cur.lastrowid
 
+    def _save_crop_atomic(self, path, crop):
+        """Encode crop to JPEG and write atomically via temp file + rename so crashes never leave torn images."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise RuntimeError(f"failed to encode face crop for {path}")
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(buf)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
     def add_event(self, ev):
         t = round(float(ev.video_time_s), 2)
         bbox = [int(round(v)) for v in ev.bbox]
         folder = "entries" if ev.event == "entry" else "exits"
         rel = f"logs/{folder}/{datetime.now():%Y-%m-%d}/{ev.face_id}_{ev.event}_{t:.2f}.jpg"
         path = self.out / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.pending_crops.append((path, ev.crop))
 
+        # Persist crop and log line before DB commit so any crash after commit never leaves a dangling reference.
+        self._save_crop_atomic(path, ev.crop)
+        self.log.info("t=%.2f %s face_id=%d bbox=%s crop=%s", t, ev.event, ev.face_id, bbox, rel)
         self.db.execute(
             "INSERT INTO events(face_id, event, video_time_s, x1, y1, x2, y2, crop, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -98,10 +115,9 @@ class Store:
         self.db.commit()
         line = {"face_id": ev.face_id, "event": ev.event, "video_time_s": t, "bbox": bbox, "crop": rel}
         self.pending_lines.append(json.dumps(line))
-        self.log.info("t=%.2f %s face_id=%d bbox=%s crop=%s", t, ev.event, ev.face_id, bbox, rel)
 
     def flush(self):
-        """Commit this frame's rows, append their events.jsonl lines, then save the crops."""
+        """Ensure DB rows are committed, then append and fsync events.jsonl lines."""
         if self.db.in_transaction:
             self.db.commit()
         if self.pending_lines:
@@ -109,9 +125,6 @@ class Store:
             self.jsonl.flush()
             os.fsync(self.jsonl.fileno())
             self.pending_lines = []
-        for path, crop in self.pending_crops:
-            cv2.imwrite(str(path), crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        self.pending_crops = []
 
     def close(self):
         self.flush()
@@ -121,6 +134,5 @@ class Store:
         self._handler.close()
 
     def save_frame(self, frame, ev):
-        path = self.out / f"logs/frames/{datetime.now():%Y-%m-%d}/{ev.face_id}_{ev.event}_{ev.video_time_s:.2f}.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(path), frame)
+        """Disabled: full-frame PNG snapshots cost ~300-750ms per event and are not part of required output."""
+        pass

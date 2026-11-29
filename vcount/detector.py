@@ -21,13 +21,21 @@ class Detection:
 
 
 class Detector:
-    def __init__(self, model_path, input_size, conf, nms_iou=0.45):
+    def __init__(self, model_path, input_size, conf, nms_iou=0.45, session=None):
         if input_size % 32:
             raise ValueError("det_input_size must be a multiple of 32")
         self.model_path = model_path
         self.size = input_size
         self.conf = conf
         self.nms_iou = nms_iou
+        # Pre-compute logit threshold so sigmoid is only evaluated on passing grid cells.
+        if 0.0 < conf < 1.0:
+            self._conf_logit = float(np.log(conf / (1.0 - conf)))
+        elif conf <= 0.0:
+            self._conf_logit = -float("inf")
+        else:
+            self._conf_logit = float("inf")
+
         # The exported network has a fixed det_input_size x det_input_size input, so the anchor grids are
         # fixed too and are built once here.
         self.anchors = {}
@@ -35,6 +43,15 @@ class Detector:
             n = input_size // s
             ys, xs = np.mgrid[0:n, 0:n]
             self.anchors[s] = np.stack([xs.ravel(), ys.ravel()], axis=1).astype(np.float32) + 0.5
+
+        self._dfl_weights = np.arange(REG_MAX, dtype=np.float32)
+        self._canvas = np.full((input_size, input_size, 3), 114, np.uint8)
+
+        # Reuse one InferenceSession across all detect() calls.
+        self._session = session if session is not None else ort.InferenceSession(
+            str(model_path), providers=["CPUExecutionProvider"]
+        )
+        self._input_name = self._session.get_inputs()[0].name
 
     def detect(self, frame):
         h, w = frame.shape[:2]
@@ -44,25 +61,24 @@ class Detector:
         resized = cv2.resize(frame, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
         rh, rw = resized.shape[:2]
 
-        canvas = np.full((self.size, self.size, 3), 114, np.uint8)
-        canvas[:rh, :rw] = resized
+        self._canvas[:] = 114
+        self._canvas[:rh, :rw] = resized
         # YOLO models are trained on RGB; swapRB converts the BGR frame.
-        blob = cv2.dnn.blobFromImage(canvas, 1 / 255.0, swapRB=True)
-        session = ort.InferenceSession(self.model_path, providers=["CPUExecutionProvider"])
-        outputs = session.run(None, {session.get_inputs()[0].name: blob})
+        blob = cv2.dnn.blobFromImage(self._canvas, 1 / 255.0, swapRB=True)
+        outputs = self._session.run(None, {self._input_name: blob})
 
         boxes, scores, kpss = [], [], []
         for out in outputs:
             stride = self.size // out.shape[2]
             p = out[0].reshape(out.shape[1], -1).T  # (cells, 64 + 1 + 15)
-            score = 1 / (1 + np.exp(-p[:, 4 * REG_MAX]))
-            keep = score >= self.conf
+            keep = p[:, 4 * REG_MAX] >= self._conf_logit
             if not keep.any():
                 continue
-            p, score, anchor = p[keep], score[keep], self.anchors[stride][keep]
+            p, anchor = p[keep], self.anchors[stride][keep]
+            score = 1.0 / (1.0 + np.exp(-p[:, 4 * REG_MAX]))
             dfl = p[:, : 4 * REG_MAX].reshape(-1, 4, REG_MAX)
             dfl = np.exp(dfl - dfl.max(axis=2, keepdims=True))
-            dist = (dfl / dfl.sum(axis=2, keepdims=True)) @ np.arange(REG_MAX, dtype=np.float32)
+            dist = (dfl / dfl.sum(axis=2, keepdims=True)) @ self._dfl_weights
             box = np.concatenate([anchor - dist[:, :2], anchor + dist[:, 2:]], axis=1) * stride
             kps = p[:, 4 * REG_MAX + 1 :].reshape(-1, 5, 3)[:, :, :2]
             kps = (kps * 2.0 + (anchor[:, None, :] - 0.5)) * stride

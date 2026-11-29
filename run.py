@@ -37,7 +37,7 @@ def main():
     store = Store(args.out)
     detector, embedder = load_models(cfg)
     pipeline = Pipeline(cfg, detector, embedder, store)
-    source = open_source(args.source)
+    source = open_source(args.source, skip=cfg["detection_frame_skip"])
     try:
         metrics = run(pipeline, source, stop)
     finally:

@@ -41,16 +41,26 @@ class Tracker:
         matched, used = [], set()
         if self.tracks and dets:
             m = iou([tr.det.bbox for tr in self.tracks], [d.bbox for d in dets])
-            # ponytail: greedy matching by IoU; Hungarian only matters in dense crowds.
-            for ti, di in sorted(np.argwhere(m >= self.iou_threshold), key=lambda p: -m[p[0], p[1]]):
-                tr = self.tracks[ti]
-                if di in used or tr in matched:
-                    continue
-                tr.det, tr.last_t = dets[di], t
-                matched.append(tr)
-                used.add(di)
+            # Greedy matching by descending IoU.
+            # np.where + argsort is faster than np.argwhere for the typical small matrices here.
+            ti_arr, di_arr = np.where(m >= self.iou_threshold)
+            if len(ti_arr):
+                vals = m[ti_arr, di_arr]
+                order = np.argsort(-vals)
+                matched_set = set()
+                for idx in order:
+                    ti, di = int(ti_arr[idx]), int(di_arr[idx])
+                    if di in used or ti in matched_set:
+                        continue
+                    tr = self.tracks[ti]
+                    tr.det, tr.last_t = dets[di], t
+                    matched.append(tr)
+                    used.add(di)
+                    matched_set.add(ti)
 
         new = [Track(next(self._ids), d, t, t, d.bbox.copy()) for i, d in enumerate(dets) if i not in used]
-        removed = [tr for tr in self.tracks if tr not in matched and t - tr.last_t > self.max_age_s]
-        self.tracks = [tr for tr in self.tracks if tr not in removed] + new
+        matched_ids = {id(tr) for tr in matched}
+        removed = [tr for tr in self.tracks if id(tr) not in matched_ids and t - tr.last_t > self.max_age_s]
+        removed_ids = {id(tr) for tr in removed}
+        self.tracks = [tr for tr in self.tracks if id(tr) not in removed_ids] + new
         return matched, new, removed

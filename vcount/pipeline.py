@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from .align import align_face, face_quality
+from .align import align_face, face_quality, pre_quality
 from .detector import Detection
 from .recognition import Gallery
 from .tracker import Tracker
@@ -32,6 +32,14 @@ def unmirror(dets, width):
     return out
 
 
+# Smart-mirror: mirror on active tracks, on the 1st empty cycle, or every Nth empty cycle.
+_MIRROR_EMPTY_PERIOD = 6
+
+# Embed-skip: after N confident matches on an isolated track, run ArcFace every Mth cycle.
+_EMBED_CONFIDENT_MIN = 3
+_EMBED_PERIOD = 4
+
+
 class Pipeline:
     def __init__(self, cfg, detector, embedder, store):
         self.detector = detector
@@ -47,25 +55,38 @@ class Pipeline:
         self.tracker = Tracker(cfg["track_max_age_s"])
         self.visits = Visits(cfg["exit_grace_s"])
         self.frame_idx = 0
+        self._empty_streak = 0   # consecutive detection cycles with zero raw detections
+        self._embed_hits = {}    # track_id -> consecutive confident match count
+        self._embed_cycle = {}   # track_id -> skipped-embed cycle counter
         self.log.info("start: %d known faces", len(self.gallery.embs))
 
     def process(self, frame, t):
         self.frame_idx += 1
-        if (self.frame_idx - 1) % self.skip:
+        if (self.frame_idx - 1) % self.skip or frame is None:
             return  # detection runs on every `detection_frame_skip`-th frame
 
         dets = self.detector.detect(frame)
         if not dets:
-            # Nothing found: try the mirror image as well. The detector misses more faces turned to
-            # one side than to the other, and mirroring swaps the sides.
-            dets = unmirror(self.detector.detect(np.ascontiguousarray(frame[:, ::-1])), frame.shape[1])
+            if self.tracker.tracks or self._empty_streak == 0 or (self._empty_streak % _MIRROR_EMPTY_PERIOD == 0):
+                dets = unmirror(
+                    self.detector.detect(np.ascontiguousarray(frame[:, ::-1])),
+                    frame.shape[1],
+                )
+        if dets:
+            self._empty_streak = 0
+        else:
+            self._empty_streak += 1
+
         dets = [d for d in dets if d.size >= self.min_face_px]
         matched, new, removed = self.tracker.update(dets, t)
+
         for tr in new:
             tr.first_crop = crop_face(frame, tr.det.bbox)
             self.log.info("t=%.2f tracking start track=%d bbox=%s", t, tr.track_id, tr.det.bbox.astype(int).tolist())
         for tr in removed:
             self.log.info("t=%.2f tracking lost track=%d face_id=%s", t, tr.track_id, tr.face_id)
+            self._embed_hits.pop(tr.track_id, None)
+            self._embed_cycle.pop(tr.track_id, None)
 
         for tr in matched + new:
             self._recognise(tr, frame, t)
@@ -76,13 +97,39 @@ class Pipeline:
             )
             if ev:
                 self.store.add_event(ev)
-                self.store.save_frame(frame, ev)
         for ev in self.visits.expire(t):
             self.store.add_event(ev)
-            self.store.save_frame(frame, ev)
         self.store.flush()
 
+    def _should_embed(self, tr):
+        """Return True if this track needs ArcFace inference on this cycle."""
+        if tr.face_id is None:
+            return True
+        tid = tr.track_id
+        if self._embed_hits.get(tid, 0) < _EMBED_CONFIDENT_MIN:
+            return True
+        cycle = self._embed_cycle.get(tid, 0) + 1
+        self._embed_cycle[tid] = cycle
+        if cycle % _EMBED_PERIOD == 0:
+            return True
+        # Force re-embedding whenever another track is close enough for crossing/ID-swap risk.
+        if len(self.tracker.tracks) > 1:
+            b1 = tr.det.bbox
+            pad = max(b1[2] - b1[0], b1[3] - b1[1]) * 1.5
+            for other in self.tracker.tracks:
+                if other.track_id == tid:
+                    continue
+                b2 = other.det.bbox
+                if not (b1[2] + pad < b2[0] or b2[2] + pad < b1[0] or b1[3] + pad < b2[1] or b2[3] + pad < b1[1]):
+                    return True
+        return False
+
     def _recognise(self, tr, frame, t):
+        if pre_quality(tr.det) < self.registration_min_quality:
+            return
+        if not self._should_embed(tr):
+            return
+
         aligned = align_face(frame, tr.det)
         quality = face_quality(tr.det, aligned)
         if quality < self.registration_min_quality:
@@ -99,6 +146,8 @@ class Pipeline:
                 tr.face_id = self.store.add_face(emb, t)
                 self.gallery.add(tr.face_id, emb)
                 self.log.info("t=%.2f registration face_id=%d track=%d quality=%.2f", t, tr.face_id, tr.track_id, quality)
+            self._embed_hits[tr.track_id] = 1
+            self._embed_cycle[tr.track_id] = 0
             return
 
         own = self.gallery.similarity(tr.face_id, emb)
@@ -107,8 +156,11 @@ class Pipeline:
             self.log.info("t=%.2f recognition track=%d face_id=%d->%d sim=%.3f", t, tr.track_id, tr.face_id, best_id, sim)
             tr.face_id = best_id
             tr.first_t, tr.first_bbox, tr.first_crop = t, tr.det.bbox.copy(), crop_face(frame, tr.det.bbox)
+            self._embed_hits[tr.track_id] = 1
+            self._embed_cycle[tr.track_id] = 0
         elif own >= self.gallery.threshold:
             self.gallery.add(tr.face_id, emb)
+            self._embed_hits[tr.track_id] = self._embed_hits.get(tr.track_id, 0) + 1
 
     def finish(self):
         """End of a file: close every open visit."""
@@ -117,7 +169,8 @@ class Pipeline:
         self.store.flush()
 
 
-PREFETCH_FRAMES = 48  # two seconds of 25 fps video, so a slow detector frame never stalls the decoder
+# Bounded prefetch keeps decode overlapped with YOLO without hoarding gigabytes of queued frames or seconds of latency.
+PREFETCH_FRAMES = 4
 END = object()
 
 

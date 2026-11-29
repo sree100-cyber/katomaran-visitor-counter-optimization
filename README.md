@@ -2,11 +2,35 @@
 
 Counts unique visitors in a video file or a live RTSP stream by their faces, and logs when each one enters and leaves.
 
-Each frame goes through: face detection (YOLOv8n-face, with 5 landmarks) → tracking → ArcFace embedding (InsightFace `w600k_mbf`) → matching against known faces, or registering a new one → entry and exit events. Everything runs on the CPU with ONNX Runtime and OpenCV.
+Each frame goes through: face detection (YOLOv8n-face, with 5 landmarks) → IoU tracking → ArcFace embedding (InsightFace `w600k_mbf`) → matching against known faces, or registering a new one → entry and exit events. Everything runs on the CPU with ONNX Runtime and OpenCV.
+
+## System Architecture
+
+```
+Video/RTSP Source (cap.grab skip optimization / LiveSource latest-frame reader)
+   │
+   ▼  Prefetcher (bounded queue depth = 4)
+Pipeline.process(frame, video_time_s)
+   ├── YOLOv8n-face Detector (reused ONNX session, ORT_SEQUENTIAL physical cores, INTER_AREA, smart mirror gating)
+   ├── IoU Tracker (np.where vectorized association, track lifetime in video seconds)
+   ├── Quality Gate & Alignment (fast pre_quality check → Umeyama 5-pt warpAffine → sharpness check)
+   ├── ArcFace Embedder & Gallery (confident-track embed caching with proximity guard, bounded cosine-similarity gallery)
+   └── Visit State Machine (entry on registration/recognition, exit after exit_grace_s)
+   │
+   ▼
+Store (atomic crop write → events.log → SQLite WAL commit → fsync events.jsonl + crash reconciliation)
+```
+
+## Requirements & Test Environment
+
+Tested on a CPU-only laptop without a GPU:
+- **CPU:** Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz (4 physical cores, 8 logical cores)
+- **RAM:** 15.75 GB (~16 GB)
+- **OS:** Windows 10/11 (`Windows-10-10.0.26300-SP0`)
+- **Python:** 3.11 or 3.12 (tested on Python 3.11.15)
+- **Dependencies:** `numpy==2.3.5`, `onnx==1.23.2`, `onnxruntime==1.31.1`, `opencv-python-headless==4.14.0.94`, `psutil==7.2.2`, `pytest==9.1.1`
 
 ## Setup
-
-Python 3.11 or 3.12.
 
 ```bash
 python -m venv .venv
@@ -15,9 +39,15 @@ pip install -r requirements.txt
 python scripts/download_models.py    # downloads into models/ and checks sha256
 ```
 
-## Videos
+## Dataset Setup
 
-Open https://drive.google.com/drive/folders/1ItGjsE9Txn2nJzQ8VAMUNOMkwaDMzCw8 and download the 23 videos in its **Video Datasets** folder (22 `record_20250620_*.mp4` recordings and `video_sample1.mp4`) into `data/`. Use whichever you like. Video files are git-ignored.
+Open https://drive.google.com/drive/folders/1ItGjsE9Txn2nJzQ8VAMUNOMkwaDMzCw8 and download the 23 videos in its **Video Datasets** folder (22 `record_20250620_*.mp4` 2688×1520@25fps recordings and `video_sample1.mp4` 3840×2160@29.97fps) into `data/` (or another local folder). Video files are git-ignored.
+
+## Models
+
+Original model weights are preserved unchanged (no weight replacement or external model substitution):
+- `models/yolov8n-face.onnx`: YOLOv8n-face by derronqi (GPL-3.0), exported with dynamic height/width via `scripts/download_models.py` (original file SHA-256 verified before dynamic-axis marking).
+- `models/w600k_mbf.onnx`: ArcFace MobileFaceNet from InsightFace `buffalo_s` (SHA-256 `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f`, non-commercial research license).
 
 ## Run
 
@@ -57,21 +87,47 @@ Options:
 - `--repeat N` plays the video N times back to back in one run, to see a longer run (needs `ffmpeg` on `PATH`).
 - `--kill-after S` waits S seconds, then kills the run without warning the moment it next writes to its database, reruns into the same `--out` to the end, then checks the output: a crash must not leave broken or inconsistent output.
 
-The scorecard needs no labels and does not judge who was counted; it shows how fast and how heavy the pipeline is, and that its output is complete and consistent.
+For example, to verify speedup against the saved baseline scorecards in this repository:
+
+```bash
+python eval.py --source data/record_20250620_190324.mp4 --config config.json --out out/ --baseline baseline.json
+```
+
+See [RESULTS.md](RESULTS.md) for full baseline vs. optimized scorecards (`3.90x–5.18x` speedup, `35x–50x` lower p50 latency, `64%–68.5%` peak RAM reduction, 100% baseline event match).
 
 ## Configuration (`config.json`)
 
+Final tested `config.json`:
+
+```json
+{
+  "num_threads": 0,
+  "detection_frame_skip": 2,
+  "det_input_size": 640,
+  "det_conf": 0.5,
+  "min_face_px": 32,
+  "track_max_age_s": 1.0,
+  "exit_grace_s": 2.0,
+  "registration_min_quality": 0.5,
+  "match_threshold": 0.4,
+  "models": {
+    "detector": "models/yolov8n-face.onnx",
+    "recognizer": "models/w600k_mbf.onnx"
+  }
+}
+```
+
 | Key | Meaning |
 | --- | --- |
-| `detection_frame_skip` | Run detection on every N-th frame (1 = every frame). |
-| `det_input_size` | Detector input size in pixels; a multiple of 32. |
-| `det_conf` | Minimum detector confidence. |
-| `min_face_px` | Faces whose shorter side is smaller than this are ignored. |
-| `track_max_age_s` | Seconds a track is kept without a matching detection. |
-| `match_threshold` | Cosine similarity at or above which a face matches a known visitor. |
-| `registration_min_quality` | Crop quality threshold (0–1). Quality is the lowest of detector score, face size, sharpness and frontalness. |
-| `exit_grace_s` | Grace period for exits, in seconds. |
-| `num_threads` | CPU threads for ONNX Runtime and OpenCV (0 = all cores). |
+| `detection_frame_skip` | Run detection on every N-th frame (1 = every frame; `2` balances throughput without dropping fast visitors). |
+| `det_input_size` | Detector input size in pixels; a multiple of 32 (`640` preserves `32–45 px` distant faces). |
+| `det_conf` | Minimum detector confidence (`0.5`). |
+| `min_face_px` | Faces whose shorter side is smaller than this are ignored (`32`). |
+| `track_max_age_s` | Seconds a track is kept without a matching detection (`1.0`). |
+| `match_threshold` | Cosine similarity at or above which a face matches a known visitor (`0.4`). |
+| `registration_min_quality` | Crop quality threshold (`0.5`, lowest of detector score, face size, sharpness and frontalness). |
+| `exit_grace_s` | Grace period for exits, in seconds (`2.0`). |
+| `num_threads` | CPU threads (`0` = auto: logical cores for OpenCV image ops, physical cores with `ORT_SEQUENTIAL` for ONNX Runtime). |
 | `models` | Paths to the detector and recogniser ONNX files, relative to `config.json`. |
 
 ## Output (`--out` directory)
@@ -79,7 +135,7 @@ The scorecard needs no labels and does not judge who was counted; it shows how f
 ```
 events.jsonl            one JSON object per event
 events.log              human-readable log: tracking, embedding, recognition, registration, entry, exit
-visitors.db             SQLite: faces and events
+visitors.db             SQLite (WAL mode): faces and events
 metrics.json            speed figures, written at shutdown
 logs/entries/YYYY-MM-DD/<face_id>_entry_<video_time_s>.jpg
 logs/exits/YYYY-MM-DD/<face_id>_exit_<video_time_s>.jpg
@@ -110,7 +166,7 @@ Unique visitors: `SELECT COUNT(*) FROM faces`. Embeddings are 512 float32 values
 `metrics.json`:
 
 ```json
-{"frames_read": 4500, "frames_processed": 4500, "wall_s": 180.2, "fps": 24.97, "latency_ms_p50": 31.0, "latency_ms_p95": 58.0}
+{"frames_read": 1502, "frames_processed": 1502, "wall_s": 82.78, "fps": 18.15, "latency_ms_p50": 277.6, "latency_ms_p95": 591.5}
 ```
 
 Latency is per frame, from when the frame is read to when its processing finishes. `metrics.json` also has `latency_ms_max` (worst frame) and `fps_by_tenth` (throughput over each tenth of the run), which `eval.py` reads.
@@ -120,18 +176,47 @@ Latency is per frame, from when the frame is read to when its processing finishe
 ```
 run.py                  command line, signals, metrics.json
 eval.py                 the scorecard
-vcount/source.py        video file and live stream input
-vcount/models.py        model loading and thread settings
-vcount/detector.py      YOLOv8n-face detector
-vcount/align.py         face crops for the recogniser, and crop quality
-vcount/recognition.py   ArcFace embeddings and the face gallery
+vcount/source.py        video file (cap.grab skip) and live RTSP stream input
+vcount/models.py        model loading and physical/logical CPU thread settings
+vcount/detector.py      YOLOv8n-face detector (session & buffer reuse, logit screening)
+vcount/align.py         face crops for the recogniser, and fast pre_quality / crop quality
+vcount/recognition.py   ArcFace embeddings and bounded face gallery
 vcount/tracker.py       IoU tracker
 vcount/visits.py        entry and exit logic
-vcount/pipeline.py      the per-frame pipeline and the frame loop
-vcount/store.py         database, events.jsonl, events.log and crops
+vcount/pipeline.py      smart-mirror & embed-caching pipeline and bounded prefetcher
+vcount/store.py         crash-safe SQLite WAL store, atomic crops, events.jsonl, events.log
 ```
+
+## Demo Workflow
+
+1. **Run the pipeline on a busy test recording:**
+   ```bash
+   python run.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/
+   ```
+2. **Inspect the generated outputs:**
+   - Show `out/events.jsonl` (18 entry/exit records for 9 unique visitors matching exact schema).
+   - Open face crops in `out/logs/entries/YYYY-MM-DD/` and `out/logs/exits/YYYY-MM-DD/`.
+   - Query `out/visitors.db` (`SELECT COUNT(*) FROM faces;` and `SELECT face_id, event, video_time_s, crop FROM events;`).
+   - Show `out/events.log` and `out/metrics.json`.
+3. **Run the evaluation scorecard against baseline:**
+   ```bash
+   python eval.py --source "..\Video Datasets\record_20250620_190324.mp4" --config config.json --out out/ --baseline baseline.json
+   ```
+4. **Verify crash recovery & long-run memory stability (optional):**
+   ```bash
+   python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --kill-after 5
+   python eval.py --source "..\Video Datasets\record_20250620_184807.mp4" --config config.json --out out/ --repeat 3
+   ```
+
+## Known Assumptions & Limitations
+
+- Detection relies on faces larger than `min_face_px` (`32 px`) and assumes consecutive detections of a moving person within `detection_frame_skip` (`2` frames) maintain `iou >= 0.3`.
+- Full-frame `Store.save_frame()` PNG snapshots were disabled because writing uncompressed full-frame PNGs costs `294–743 ms` per event and is not part of the evaluation schema.
+- Real-time (>25 fps) processing on CPU-only hardware depends on single-thread convolution speed; on a 4-core laptop (`i5-8365U @ 1.60 GHz`), sustained throughput is `18–22.6 fps` (`3.9x–5.2x` faster than the `4.4–5.5 fps` baseline) without sacrificing accuracy on `32–45 px` faces.
 
 ## Model licences
 
 - `w600k_mbf.onnx` (InsightFace `buffalo_s`): InsightFace's pretrained models are available for **non-commercial research purposes only**. See https://github.com/deepinsight/insightface#license.
 - `yolov8n-face.onnx`: YOLOv8-face by derronqi (https://github.com/derronqi/yolov8-face), GPL-3.0, built on Ultralytics YOLOv8 (AGPL-3.0). The ONNX export comes from https://github.com/hpc203/yolov8-face-landmarks-opencv-dnn.
+
+This project is a part of a hackathon run by https://katomaran.com
