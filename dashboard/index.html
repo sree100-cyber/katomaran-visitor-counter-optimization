@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101a22">
+    <title>Visitor Intelligence | Katomaran</title>
+    <link rel="stylesheet" href="/assets/styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="/" aria-label="Katomaran Visitor Intelligence home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><path d="M5 24.5V12.8l11-6.3 11 6.3v11.7L16 30z"/><path d="m5 12.8 11 6.4 11-6.4M16 19.2V30"/></svg>
+          </span>
+          <span class="brand-copy"><strong>katomaran</strong><small>VISITOR INTELLIGENCE</small></span>
+        </a>
+
+        <div class="side-label">WORKSPACE</div>
+        <nav class="side-nav" aria-label="Dashboard sections">
+          <a class="nav-link active" href="#overview"><span class="nav-icon">◫</span>Overview</a>
+          <a class="nav-link" href="#video-review"><span class="nav-icon">▷</span>Video review</a>
+          <a class="nav-link" href="#visitors"><span class="nav-icon">◎</span>Visitor gallery</a>
+          <a class="nav-link" href="#event-history"><span class="nav-icon">≡</span>Event history</a>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+        <section class="pipeline-card">
+          <span class="pipeline-orb"></span>
+          <div><strong>On-device pipeline</strong><small>CPU · Local processing</small></div>
+          <span class="secure-mark" title="Runs locally">⌂</span>
+        </section>
+        <div class="sidebar-footer">KATOMARAN <span>·</span> ANALYTICS</div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumb"><span>Workspace</span><span class="crumb-divider">/</span><strong>Overview</strong></div>
+          <div class="topbar-right">
+            <label class="run-picker-label" for="run-picker">RUN</label>
+            <select id="run-picker" aria-label="Select a processing run"></select>
+            <span id="status-pill" class="status-pill"><span class="status-dot"></span><span id="status-text">Ready</span></span>
+            <span class="avatar" aria-label="Local workspace">K</span>
+          </div>
+        </header>
+
+        <div class="page-wrap">
+          <section id="overview" class="page-heading">
+            <div>
+              <p class="eyebrow">VISITOR ANALYTICS <span class="eyebrow-line"></span></p>
+              <h1>Visitor intelligence</h1>
+              <p class="subheading">A clear view of who came in, who left, and what your video reveals.</p>
+            </div>
+            <div class="heading-meta"><span class="live-indicator"></span><span id="run-caption">Waiting for a run</span></div>
+          </section>
+
+          <section class="upload-strip" aria-label="Upload a video for processing">
+            <div class="upload-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14.5v4A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5v-4"/></svg>
+            </div>
+            <div class="upload-copy">
+              <strong>Process a video</strong>
+              <span id="upload-help">Upload a recording to run the existing face recognition pipeline locally.</span>
+            </div>
+            <input id="video-input" type="file" accept="video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,video/webm,.m4v" hidden>
+            <button id="upload-button" class="button button-primary" type="button">
+              <span>Choose video</span><span class="button-arrow">↗</span>
+            </button>
+          </section>
+          <div id="error-banner" class="error-banner" role="alert" hidden></div>
+          <div id="processing-banner" class="processing-banner" role="status" hidden>
+            <span class="spinner"></span><span id="processing-message">Processing video…</span>
+            <span id="processing-elapsed" class="processing-elapsed"></span>
+          </div>
+
+          <section class="kpi-grid" aria-label="Visitor totals">
+            <article class="kpi-card accent-teal">
+              <div class="kpi-top"><span class="kpi-icon icon-teal">◉</span><span class="kpi-label">TOTAL VISITORS</span><span class="kpi-decoration">01</span></div>
+              <div class="kpi-value" id="kpi-visitors">—</div>
+              <div class="kpi-foot"><span class="kpi-foot-dot teal-dot"></span><span>Unique recognized faces</span></div>
+            </article>
+            <article class="kpi-card accent-blue">
+              <div class="kpi-top"><span class="kpi-icon icon-blue">↘</span><span class="kpi-label">ENTRIES</span><span class="kpi-decoration">02</span></div>
+              <div class="kpi-value" id="kpi-entries">—</div>
+              <div class="kpi-foot"><span class="kpi-foot-dot blue-dot"></span><span>Recorded arrivals</span></div>
+            </article>
+            <article class="kpi-card accent-amber">
+              <div class="kpi-top"><span class="kpi-icon icon-amber">↗</span><span class="kpi-label">EXITS</span><span class="kpi-decoration">03</span></div>
+              <div class="kpi-value" id="kpi-exits">—</div>
+              <div class="kpi-foot"><span class="kpi-foot-dot amber-dot"></span><span>Recorded departures</span></div>
+            </article>
+            <article class="kpi-card accent-violet">
+              <div class="kpi-top"><span class="kpi-icon icon-violet">⌂</span><span class="kpi-label">CURRENT OCCUPANCY</span><span class="kpi-decoration">04</span></div>
+              <div class="kpi-value" id="kpi-occupancy">—</div>
+              <div class="kpi-foot"><span class="kpi-foot-dot violet-dot"></span><span>Visitors currently inside</span></div>
+            </article>
+          </section>
+
+          <section class="content-grid">
+            <article id="video-review" class="panel video-panel">
+              <div class="panel-heading">
+                <div><p class="panel-kicker">SOURCE REVIEW</p><h2>Video &amp; detections</h2></div>
+                <span class="panel-tag"><span class="tag-dot"></span>EVENT BOXES</span>
+              </div>
+              <div class="video-stage" id="video-stage">
+                <video id="source-video" controls preload="metadata" playsinline hidden></video>
+                <canvas id="detection-overlay" hidden></canvas>
+                <div id="video-empty" class="video-empty">
+                  <span class="video-empty-icon">▷</span>
+                  <strong>No source video attached</strong>
+                  <span>Choose a video to see event-time bounding boxes and visitor IDs.</span>
+                </div>
+              </div>
+              <div class="video-foot">
+                <span class="video-legend"><i class="legend-box"></i>Event-time face box</span>
+                <span id="video-note">Event-time boxes only; continuous detections are not exported.</span>
+              </div>
+            </article>
+
+            <article class="panel performance-panel">
+              <div class="panel-heading">
+                <div><p class="panel-kicker">RUNTIME TELEMETRY</p><h2>Performance</h2></div>
+                <span class="perf-glyph">⌁</span>
+              </div>
+              <div class="perf-primary">
+                <div><span class="metric-label">THROUGHPUT</span><div class="perf-number"><span id="metric-fps">—</span><small> FPS</small></div></div>
+                <div id="fps-spark" class="perf-spark" aria-label="Throughput over run segments"></div>
+              </div>
+              <div class="metric-list">
+                <div class="metric-row"><span><i class="metric-mark mark-blue"></i>Latency · p50</span><strong id="metric-p50">—</strong></div>
+                <div class="metric-row"><span><i class="metric-mark mark-purple"></i>Latency · p95</span><strong id="metric-p95">—</strong></div>
+                <div class="metric-row"><span><i class="metric-mark mark-green"></i>Processing time</span><strong id="metric-time">—</strong></div>
+                <div class="metric-row"><span><i class="metric-mark mark-orange"></i>Peak RAM</span><strong id="metric-ram">—</strong></div>
+              </div>
+              <div class="performance-foot"><span class="perf-foot-icon">i</span><span>Metrics are read from this run’s <code>metrics.json</code>.</span></div>
+            </article>
+          </section>
+
+          <section id="visitors" class="panel gallery-panel">
+            <div class="section-heading">
+              <div><p class="panel-kicker">RECOGNIZED FACES</p><h2>Visitor gallery</h2></div>
+              <span id="visitor-count-label" class="section-count">0 visitors</span>
+            </div>
+            <div id="visitor-gallery" class="visitor-grid">
+              <div class="empty-state">Visitor crops from completed runs will appear here.</div>
+            </div>
+          </section>
+
+          <section id="event-history" class="panel event-panel">
+            <div class="section-heading">
+              <div><p class="panel-kicker">SOURCE: EVENTS.JSONL</p><h2>Event history</h2></div>
+              <div class="table-tools"><span id="event-count-label" class="section-count">0 events</span></div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>VISITOR</th><th>EVENT</th><th>VIDEO TIME</th><th>BOUNDING BOX</th><th>FACE CROP</th></tr></thead>
+                <tbody id="event-table">
+                  <tr><td class="table-empty" colspan="5">Events from the selected run will appear here.</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-footer">
+              <span id="page-label">No events</span>
+              <div class="page-controls">
+                <button id="previous-page" class="page-button" type="button" aria-label="Previous events" disabled>‹</button>
+                <button id="next-page" class="page-button" type="button" aria-label="Next events" disabled>›</button>
+              </div>
+            </div>
+          </section>
+
+          <footer class="page-footer"><span>VISITOR COUNTER <i>·</i> CPU-OPTIMIZED PIPELINE</span><span id="footer-run">Local processing · no demo data</span></footer>
+        </div>
+      </main>
+    </div>
+    <script src="/assets/app.js" defer></script>
+  </body>
+</html>

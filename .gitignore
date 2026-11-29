@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 out/
 out_*/
+uploads/
+.env
+!.env.example

@@ -65,6 +65,49 @@ python run.py --source data/record_20250620_190324.mp4 --config config.json --ou
 
 Speed figures for each run (FPS and per-frame latency) are written to `out/metrics.json`, described below.
 
+## Local Dashboard
+
+Start the dashboard from the project directory with the project's virtual environment activated:
+
+```powershell
+python dashboard.py
+```
+
+Open `http://127.0.0.1:8000`. The dashboard runs locally, accepts MP4, MOV, AVI, MKV, WEBM, and M4V uploads up to 2 GB, and starts the unchanged `run.py` pipeline with the existing `config.json`. Each upload gets its own folder under `out/dashboard-<run-id>/`; uploaded source videos are kept in the ignored `uploads/` folder so they can be previewed alongside the results.
+
+The overview reads visitor counts, occupancy, event history, and crop paths from the run's `events.jsonl`, and performance values from `metrics.json`. The dashboard samples peak resident memory while the pipeline runs and adds `peak_ram_mb` to that run's metrics file. Video overlays show the bounding boxes and visitor IDs recorded at entry and exit events; the pipeline does not export continuous per-frame detections. Earlier output folders can be selected from the run picker.
+
+The event JSONL format, SQLite schema, detector/tracker/recognition logic, and `config.json` are unchanged. Stop the local server with Ctrl+C.
+
+## Public Deployment (Docker + Caddy)
+
+For a public deployment, use an Ubuntu 24.04 x86-64 VM with Docker Compose, a domain name, and a persistent disk. A starting size of 4 vCPU, 8 GB RAM, and 50 GB disk gives the CPU pipeline room to process video while retaining uploads and results. The dashboard handles face crops and source videos, so keep it behind HTTPS and authentication; do not publish port 8000 directly.
+
+1. Install Docker Engine and the Compose plugin on the VM. Point the domain's DNS A record to the VM and allow inbound TCP ports 80/443 (plus SSH restricted to your IP) in the cloud firewall.
+2. Copy or clone this project onto the VM. Copy `.env.example` to `.env`, then set `DOMAIN`, `ACME_EMAIL`, and a unique `DASHBOARD_USER`.
+3. Generate a password hash. Caddy reads the password without echoing it when attached to a terminal:
+   ```sh
+   docker run --rm -it caddy:2 caddy hash-password
+   ```
+   Paste the resulting hash into `DASHBOARD_PASSWORD_HASH` in `.env`. Keep `.env` private; it is ignored by Git.
+4. Start and check the deployment:
+   ```sh
+   docker compose config
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f app caddy
+   ```
+   Once DNS resolves and ports 80/443 are reachable, Caddy obtains and renews the HTTPS certificate. Sign in with the configured dashboard username and password at `https://<DOMAIN>`.
+
+The image includes the repository-pinned ONNX model weights (`models/`) and installs the pinned Python dependencies (`scripts/download_models.py` stays available as a SHA-256 presence check). Docker named volumes retain `out/`, uploaded videos, and Caddy certificates across container updates. Back up the `visitor_output` and `visitor_uploads` volumes; `docker compose down` preserves them, while `docker compose down -v` deletes them. `DASHBOARD_HOST`, `DASHBOARD_PORT` (and `PORT`), `DASHBOARD_OUT_DIR`, and `DASHBOARD_UPLOAD_DIR` are configurable for container/PaaS use; the normal local default remains `127.0.0.1:8000`.
+
+### Managed Container PaaS (e.g. Railway / Render) or Authenticated Tunnel
+
+If deploying [Dockerfile](Dockerfile) directly on a managed platform without Caddy (`compose.yaml`):
+1. Provide a persistent volume (for example mounted at `/data`) and set `DASHBOARD_OUT_DIR=/data/out` and `DASHBOARD_UPLOAD_DIR=/data/uploads`.
+2. Set `DASHBOARD_USER` and `DASHBOARD_PASSWORD` so built-in HTTP Basic Auth protects all routes while `/healthz` stays open for platform health checks (`$PORT` is respected automatically).
+3. Allocate at least **4 vCPU / 4–8 GB RAM** for smooth high-resolution CPU inference. Note that Cloudflare Quick Tunnels (`cloudflared tunnel --url http://127.0.0.1:8000`, recommended only alongside `--auth-password`) enforce a 100 MB per-upload proxy limit on free tiers.
+
 ## Scorecard (`eval.py`)
 
 ```bash

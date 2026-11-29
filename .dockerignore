@@ -1,0 +1,13 @@
+.git/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+out/
+out_*/
+uploads/
+data/
+Video Datasets/
+tests/
