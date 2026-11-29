@@ -5,6 +5,7 @@ Counts unique visitors in a video file or live RTSP stream by face recognition, 
 > ### Quick Access for Reviewers
 > - **Live Deployed Dashboard:** https://dashboard-production-aa21b723.up.railway.app/#event-history
 > - **Login Credentials (HTTP Basic Auth):** Username `judge` · Password `katomaran2026`
+> - **LOOM DEMO VIDEO :** https://www.loom.com/share/f8130ae9730448d5b98e3451d58a4926
 > - **Health Check Endpoint:** https://dashboard-production-aa21b723.up.railway.app/healthz (`200 OK`, unauthenticated)
 > - **Pre-generated Sample Outputs:** [sample_output/](sample_output/) (`events.jsonl`, `events.log`, `visitors.db`, `metrics.json`, and 18 entry/exit face crops)
 > - **Full Benchmark Report:** [RESULTS.md](RESULTS.md) (**3.69x–5.12x** CPU speedup locally, **37.74 FPS** on Railway, **100% baseline event parity**)
