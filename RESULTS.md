@@ -139,10 +139,9 @@ Every test below was executed cleanly after freezing `config.json` (`det_workers
 | Rerun continuity (returning visitor IDs) | 2× runs into shared `--out` (`video_sample1.mp4`) | — | — | — | — | — | — | **PASS** (24 events, 6 persistent `face_id`s, 6 DB rows) |
 | Live Railway container CPU inference | Deployed dashboard (`record_20250620_184807.mp4`) | **37.74** | **39.80** | **176.0** | — | **345.3 MB** | — | **PASS** (18 events, 9 visitors) |
 
-<details>
-<summary>Original baseline scorecards (unmodified commit e9e730a) & detailed per-video deltas</summary>
+## 8. Original Baseline (`e9e730a`) & Detailed Final (`2x2`) Scorecards
 
-### Original Baselines (`e9e730a`)
+### Original Unmodified Baselines (`git` commit `e9e730a`)
 - **`record_20250620_190324.mp4`** (1502 frames, 2688×1520 @ 25.03 fps): `4.37 fps` (`0.17x` real time; first tenth `5.59`, last tenth `3.62`), wall `345.16 s`, latency `p50 12247.5 / p95 15986.9 / max 19569.9 ms`, `1103.5 CPU-s` (`3.20` cores), peak RAM `860 MB` (`-1.96 MB/min`), `6` events, `3` visitors.
 - **`record_20250620_184807.mp4`** (1502 frames, 2688×1520 @ 25.03 fps): `4.61 fps` (`0.18x` real time; first tenth `3.74`, last tenth `4.72`), wall `326.82 s`, latency `p50 10489.5 / p95 13666.1 / max 14948.9 ms`, `1170.8 CPU-s` (`3.58` cores), peak RAM `856 MB` (`+0.45 MB/min`), `18` events, `9` visitors.
 - **`video_sample1.mp4`** (240 frames, 3840×2160 @ 29.97 fps): `5.49 fps` (`0.18x` real time; first tenth `4.08`, last tenth `7.21`), wall `44.94 s`, latency `p50 8665.9 / p95 10236.7 / max 10376.0 ms`, `152.7 CPU-s` (`3.40` cores), peak RAM `1603 MB` (`-1508.56 MB/min`), `12` events, `6` visitors.
@@ -152,11 +151,9 @@ Every test below was executed cleanly after freezing `config.json` (`det_workers
 - **`record_20250620_184807.mp4`:** Speed `4.61 → 20.30 fps` (**4.40x**, first/last tenth `18.60 / 21.03 fps`), real-time `0.18x → 0.81x`, wall `326.82 s → 75.20 s` (`-77.0%`), latency `p50 10489.5 → 334.6 ms` / `p95 13666.1 → 682.3 ms` / `max 14948.9 → 862.5 ms`, CPU `1170.8 s (3.58c) → 289.3 s (3.85c)`, peak RAM `856 → 369 MB` (`+4.1 MB` growth), `18/18` exact events (`9/9` visitors).
 - **`video_sample1.mp4` (4K):** Speed `5.49 → 20.27 fps` (**3.69x**, first/last tenth `17.41 / 20.61 fps`), real-time `0.18x → 0.68x`, wall `44.94 s → 13.15 s` (`-70.7%`), latency `p50 8665.9 → 355.1 ms` / `p95 10236.7 → 399.8 ms` / `max 10376.0 → 426.4 ms`, CPU `152.7 s (3.40c) → 63.8 s (4.85c)`, peak RAM `1603 → 557 MB` (`+5.8 MB` growth), `12/12` exact events (`6/6` visitors).
 
-</details>
-
 ---
 
-## 8. Limitations & Tradeoffs
+## 9. Limitations & Tradeoffs
 
 1. **Real-Time Margin on Low-Wattage Laptop CPUs:** On this 15 W `i5-8365U` laptop CPU, sustained throughput reaches `19.3–22.6 fps` (`0.68x–0.90x` real-time, peaking at `27.19 fps`), whereas on Railway's server CPU the same code processes at `37.74 fps` (`1.51x` real-time).
 2. **`2x2` vs `1x4` RAM/Latency Option:** Parallel `2x2` adds `+61 MB` RAM (`~306 → 366 MB`) and shifts p50 latency from `~265 ms` to `~330 ms` for a `+13.8%` overall wall-time win; set `"det_workers": 1` in `config.json` when minimum RAM/latency is preferred.

@@ -62,11 +62,29 @@ Crash-Safe Store (atomic JPEG crops → events.log → SQLite WAL commit → fsy
 
 ---
 
+## Optimizations Implemented
+
+All speedups and memory reductions preserve the original model weights, `run.py` / `eval.py` CLI behavior, SQLite schema, and `events.jsonl` contract:
+
+1. **Eliminated Per-Frame ONNX Session Rebuilds (`vcount/detector.py`, `vcount/models.py`):** Reuses pre-loaded ONNX Runtime sessions instead of reconstructing `ort.InferenceSession()` on every frame (which cost 44%–55% of baseline runtime), pre-allocates the 640×640 letterbox canvas and DFL weights, pre-filters logits before `exp`/`sigmoid`, and configures `ORT_SEQUENTIAL`, `ORT_ENABLE_ALL`, `inter_op_num_threads=1`, and `allow_spinning=0`.
+2. **Bounded FIFO Parallel `2x2` Detector Pool (`vcount/detector.py`, `vcount/pipeline.py`):** Runs `2` parallel stateless YOLOv8n-face workers (`2` ORT intra threads each, aligned to 4 physical cores) with a bounded `Prefetcher` (`depth=2`). Detections are drained sequentially in **strict FIFO frame order** so tracking, IDs, and events stay 100% deterministic.
+3. **Skipped-Frame Decode Avoidance (`vcount/source.py`, `run.py`):** Uses lightweight `cap.grab()` instead of full `cap.read()` decode on frames skipped by `detection_frame_skip=2`, keeping exact frame numbers and PTS timestamps without decoding discarded 4K/2.7K frames.
+4. **Smart Mirror Gating (`vcount/pipeline.py`):** Runs mirrored detection immediately whenever faces/tracks are active or on the first empty cycle, then checks every 6th empty cycle when the scene remains empty.
+5. **Pre-Quality Gate & Safe Embedding Cache (`vcount/align.py`, `vcount/pipeline.py`, `vcount/recognition.py`):** Rejects weak/tiny/profile detections via `pre_quality` before running `warpAffine`/`Laplacian`; reuses ArcFace embeddings for 3 out of 4 cycles once a track has ≥ 3 confident gallery matches and zero nearby neighbor tracks (`1.5 × face_size` safety guard); bounds `Gallery` cache (`max_per_id=8`).
+6. **Vectorized IoU Tracker & Atomic Crash-Safe Storage (`vcount/tracker.py`, `vcount/store.py`):** Vectorized tracker matching (`np.where`/`np.argsort`), enabled SQLite WAL mode (`PRAGMA synchronous=NORMAL`), enforced atomic JPEG crop writes (`fsync` + `os.replace`) and `events.log` logging before SQLite commit plus startup crash reconciliation, and removed unneeded full-frame PNG dumps (`294–743 ms` per event).
+7. **Live Web Dashboard Bonus (`dashboard.py`, `dashboard/`):** Added a zero-modification web dashboard (local & public on Railway) displaying live KPIs, visitor gallery, paginated `events.jsonl` history, source video with event bounding boxes, and performance telemetry.
+
+---
+
 ## Local Setup & Run Commands
 
-### 1. Environment & Dependencies
+### 1. Test Machine Hardware & Environment
 
-Tested on Windows 10/11 (`i5-8365U`, 4 cores / 8 threads, 16 GB RAM) and Linux containers (Python 3.11 / 3.12):
+Tested on a CPU-only laptop without discrete GPU acceleration:
+- **CPU:** Intel(R) Core(TM) i5-8365U CPU @ 1.60GHz (4 physical cores, 8 logical cores)
+- **GPU:** None used (100% CPU-only execution via ONNX Runtime `CPUExecutionProvider`)
+- **RAM:** 15.75 GB (~16 GB)
+- **OS / Python:** Windows 10/11 (`Windows-10-10.0.26300-SP0`) and Linux containers, Python 3.11 / 3.12 (tested on Python 3.11.15)
 
 ```bash
 python -m venv .venv
