@@ -1,4 +1,6 @@
 """Per-frame processing: detect -> track -> recognise/register -> entry/exit events."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import queue
 import threading
 import time
@@ -60,12 +62,12 @@ class Pipeline:
         self._embed_cycle = {}   # track_id -> skipped-embed cycle counter
         self.log.info("start: %d known faces", len(self.gallery.embs))
 
-    def process(self, frame, t):
+    def process(self, frame, t, prefetched_dets=None):
         self.frame_idx += 1
         if (self.frame_idx - 1) % self.skip or frame is None:
             return  # detection runs on every `detection_frame_skip`-th frame
 
-        dets = self.detector.detect(frame)
+        dets = self.detector.detect(frame) if prefetched_dets is None else prefetched_dets
         if not dets:
             if self.tracker.tracks or self._empty_streak == 0 or (self._empty_streak % _MIRROR_EMPTY_PERIOD == 0):
                 dets = unmirror(
@@ -212,6 +214,13 @@ class Prefetcher:
 
 def run(pipeline, source, stop):
     """Frame loop. Returns the metrics.json dict."""
+    workers = getattr(pipeline.detector, "workers", 1)
+    if workers <= 1:
+        return _run_sequential(pipeline, source, stop)
+    return _run_parallel(pipeline, source, stop, workers)
+
+
+def _run_sequential(pipeline, source, stop):
     latencies, done = [], []  # per frame: read-to-finished in ms, finish time in s since start
     frames = Prefetcher(source)
     ended = False
@@ -234,7 +243,77 @@ def run(pipeline, source, stop):
     wall = time.perf_counter() - start
     if ended:
         pipeline.finish()
+    return _build_metrics(source, latencies, done, wall)
 
+
+def _run_parallel(pipeline, source, stop, workers):
+    """Run forward YOLO detections in parallel while strictly ordering all pipeline state updates."""
+    latencies, done = [], []
+    frames = Prefetcher(source, depth=2)
+    inflight = deque()
+    max_det_inflight = workers + 1
+    det_inflight = 0
+    skip = pipeline.skip
+    det_frame_counter = 0
+    ended = False
+    start = time.perf_counter()
+
+    def _drain_one():
+        nonlocal det_inflight
+        is_det, frame, video_t, read_t, fut = inflight.popleft()
+        if is_det:
+            det_inflight -= 1
+            dets = fut.result()
+            pipeline.process(frame, video_t, prefetched_dets=dets)
+        else:
+            pipeline.process(frame, video_t)
+        now = time.perf_counter()
+        latencies.append((now - read_t) * 1000.0)
+        done.append(now - start)
+        while inflight and not inflight[0][0]:
+            is_det2, f2, vt2, rt2, _ = inflight.popleft()
+            pipeline.process(f2, vt2)
+            now2 = time.perf_counter()
+            latencies.append((now2 - rt2) * 1000.0)
+            done.append(now2 - start)
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            while not stop.is_set():
+                if det_inflight >= max_det_inflight:
+                    _drain_one()
+                    continue
+                item = frames.get()
+                if item is END:
+                    ended = True
+                    break
+                if item is None:
+                    continue
+                frame, video_t, read_t = item
+                det_frame_counter += 1
+                is_det = ((det_frame_counter - 1) % skip == 0) and (frame is not None)
+                if is_det:
+                    fut = executor.submit(pipeline.detector.detect, frame)
+                    det_inflight += 1
+                    inflight.append((True, frame, video_t, read_t, fut))
+                else:
+                    inflight.append((False, frame, video_t, read_t, None))
+                    # Drain immediately when head of queue is a skipped frame so order & latencies stay tight.
+                    while inflight and not inflight[0][0]:
+                        _drain_one()
+
+            while inflight and not stop.is_set():
+                _drain_one()
+    finally:
+        frames.close()
+
+    wall = time.perf_counter() - start
+    if ended:
+        pipeline.finish()
+    return _build_metrics(source, latencies, done, wall)
+
+
+def _build_metrics(source, latencies, done, wall):
     lat = np.array(latencies) if latencies else np.zeros(1)
     return {
         "frames_read": source.frames_read,

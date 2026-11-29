@@ -9,12 +9,12 @@ Each frame goes through: face detection (YOLOv8n-face, with 5 landmarks) → IoU
 ```
 Video/RTSP Source (cap.grab skip optimization / LiveSource latest-frame reader)
    │
-   ▼  Prefetcher (bounded queue depth = 4)
-Pipeline.process(frame, video_time_s)
-   ├── YOLOv8n-face Detector (reused ONNX session, ORT_SEQUENTIAL physical cores, INTER_AREA, smart mirror gating)
+   ▼  Prefetcher (depth = 2) + DetectorPool (2 parallel YOLO workers × 2 ORT intra threads)
+Pipeline.process(frame, video_time_s, prefetched_dets)  [strict FIFO frame order]
+   ├── YOLOv8n-face Forward + Conditional Smart-Mirror Fallback (INTER_AREA @ 640px)
    ├── IoU Tracker (np.where vectorized association, track lifetime in video seconds)
    ├── Quality Gate & Alignment (fast pre_quality check → Umeyama 5-pt warpAffine → sharpness check)
-   ├── ArcFace Embedder & Gallery (confident-track embed caching with proximity guard, bounded cosine-similarity gallery)
+   ├── ArcFace Embedder & Gallery (confident-track embed caching with proximity guard, bounded gallery)
    └── Visit State Machine (entry on registration/recognition, exit after exit_grace_s)
    │
    ▼
@@ -46,7 +46,7 @@ Open https://drive.google.com/drive/folders/1ItGjsE9Txn2nJzQ8VAMUNOMkwaDMzCw8 an
 ## Models
 
 Original model weights are preserved unchanged (no weight replacement or external model substitution):
-- `models/yolov8n-face.onnx`: YOLOv8n-face by derronqi (GPL-3.0), exported with dynamic height/width via `scripts/download_models.py` (original file SHA-256 verified before dynamic-axis marking).
+- `models/yolov8n-face.onnx`: YOLOv8n-face by derronqi (GPL-3.0), exported with dynamic height/width via `scripts/download_models.py` (SHA-256 verified on download).
 - `models/w600k_mbf.onnx`: ArcFace MobileFaceNet from InsightFace `buffalo_s` (SHA-256 `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f`, non-commercial research license).
 
 ## Run
@@ -93,15 +93,17 @@ For example, to verify speedup against the saved baseline scorecards in this rep
 python eval.py --source data/record_20250620_190324.mp4 --config config.json --out out/ --baseline baseline.json
 ```
 
-See [RESULTS.md](RESULTS.md) for full baseline vs. optimized scorecards (`3.90x–5.18x` speedup, `35x–50x` lower p50 latency, `64%–68.5%` peak RAM reduction, 100% baseline event match).
+See [RESULTS.md](RESULTS.md) for the `1x4` vs `2x2` vs `3x2` vs `4x1` benchmark study and full baseline vs. final scorecards (`3.69x–5.12x` speedup, `95.9%–97.3%` lower p50 latency, `56.9%–65.3%` peak RAM reduction, 100% exact baseline event parity).
 
 ## Configuration (`config.json`)
 
-Final tested `config.json`:
+Final frozen `config.json`:
 
 ```json
 {
   "num_threads": 0,
+  "det_workers": 2,
+  "det_intra_threads": 2,
   "detection_frame_skip": 2,
   "det_input_size": 640,
   "det_conf": 0.5,
@@ -119,7 +121,7 @@ Final tested `config.json`:
 
 | Key | Meaning |
 | --- | --- |
-| `detection_frame_skip` | Run detection on every N-th frame (1 = every frame; `2` balances throughput without dropping fast visitors). |
+| `detection_frame_skip` | Run detection on every N-th frame (1 = every frame; `2` balances speed without dropping fast visitors). |
 | `det_input_size` | Detector input size in pixels; a multiple of 32 (`640` preserves `32–45 px` distant faces). |
 | `det_conf` | Minimum detector confidence (`0.5`). |
 | `min_face_px` | Faces whose shorter side is smaller than this are ignored (`32`). |
@@ -127,7 +129,9 @@ Final tested `config.json`:
 | `match_threshold` | Cosine similarity at or above which a face matches a known visitor (`0.4`). |
 | `registration_min_quality` | Crop quality threshold (`0.5`, lowest of detector score, face size, sharpness and frontalness). |
 | `exit_grace_s` | Grace period for exits, in seconds (`2.0`). |
-| `num_threads` | CPU threads (`0` = auto: logical cores for OpenCV image ops, physical cores with `ORT_SEQUENTIAL` for ONNX Runtime). |
+| `num_threads` | CPU thread base (`0` = auto-detect logical/physical core counts). |
+| `det_workers` | Parallel stateless YOLO detector sessions (`2` yields fastest overall throughput on 4 physical cores while preserving strict FIFO ordering; set to `1` for lowest RAM/latency). |
+| `det_intra_threads` | ONNX Runtime `intra_op_num_threads` per detector worker (`2` for `2x2` alignment on 4 physical cores). |
 | `models` | Paths to the detector and recogniser ONNX files, relative to `config.json`. |
 
 ## Output (`--out` directory)
@@ -166,7 +170,7 @@ Unique visitors: `SELECT COUNT(*) FROM faces`. Embeddings are 512 float32 values
 `metrics.json`:
 
 ```json
-{"frames_read": 1502, "frames_processed": 1502, "wall_s": 82.78, "fps": 18.15, "latency_ms_p50": 277.6, "latency_ms_p95": 591.5}
+{"frames_read": 1502, "frames_processed": 1502, "wall_s": 81.73, "fps": 18.38, "latency_ms_p50": 367.0, "latency_ms_p95": 873.3}
 ```
 
 Latency is per frame, from when the frame is read to when its processing finishes. `metrics.json` also has `latency_ms_max` (worst frame) and `fps_by_tenth` (throughput over each tenth of the run), which `eval.py` reads.
@@ -177,13 +181,13 @@ Latency is per frame, from when the frame is read to when its processing finishe
 run.py                  command line, signals, metrics.json
 eval.py                 the scorecard
 vcount/source.py        video file (cap.grab skip) and live RTSP stream input
-vcount/models.py        model loading and physical/logical CPU thread settings
-vcount/detector.py      YOLOv8n-face detector (session & buffer reuse, logit screening)
+vcount/models.py        model loading and parallel/sequential CPU thread settings
+vcount/detector.py      YOLOv8n-face detector and DetectorPool (session & buffer reuse)
 vcount/align.py         face crops for the recogniser, and fast pre_quality / crop quality
 vcount/recognition.py   ArcFace embeddings and bounded face gallery
 vcount/tracker.py       IoU tracker
 vcount/visits.py        entry and exit logic
-vcount/pipeline.py      smart-mirror & embed-caching pipeline and bounded prefetcher
+vcount/pipeline.py      ordered parallel forward detection, smart-mirror, embed caching, prefetcher
 vcount/store.py         crash-safe SQLite WAL store, atomic crops, events.jsonl, events.log
 ```
 
@@ -212,7 +216,7 @@ vcount/store.py         crash-safe SQLite WAL store, atomic crops, events.jsonl,
 
 - Detection relies on faces larger than `min_face_px` (`32 px`) and assumes consecutive detections of a moving person within `detection_frame_skip` (`2` frames) maintain `iou >= 0.3`.
 - Full-frame `Store.save_frame()` PNG snapshots were disabled because writing uncompressed full-frame PNGs costs `294–743 ms` per event and is not part of the evaluation schema.
-- Real-time (>25 fps) processing on CPU-only hardware depends on single-thread convolution speed; on a 4-core laptop (`i5-8365U @ 1.60 GHz`), sustained throughput is `18–22.6 fps` (`3.9x–5.2x` faster than the `4.4–5.5 fps` baseline) without sacrificing accuracy on `32–45 px` faces.
+- Real-time (>25 fps) processing on CPU-only hardware depends on single-thread convolution speed; on a 4-core laptop (`i5-8365U @ 1.60 GHz`), the `2x2` detector pool achieves `19.3–22.6 fps` (`3.7x–5.1x` faster than the `4.4–5.5 fps` baseline) without sacrificing accuracy on `32–45 px` faces.
 
 ## Model licences
 

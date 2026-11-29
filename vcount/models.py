@@ -5,25 +5,35 @@ import cv2
 import onnxruntime as ort
 import psutil
 
-from .detector import Detector
+from .detector import Detector, DetectorPool
 from .recognition import Embedder
 
 
-def set_threads(num_threads):
-    """Configure OpenCV and return (ort_intra_threads, cv_threads).
+def set_threads(num_threads, det_workers=1, det_intra_threads=0):
+    """Configure OpenCV threads and return (det_intra, rec_intra).
 
-    When num_threads == 0 (auto), OpenCV scales across logical cores for fast image resizing,
-    while ONNX Runtime uses physical cores (avoids hyperthread contention on CPU convolutions).
+    When num_threads == 0 (auto) and det_workers == 1, OpenCV scales across logical cores for fast
+    resizing while ONNX Runtime uses physical cores (avoids hyperthread contention on CPU convolutions).
+    When det_workers > 1, OpenCV threads per resize call are scaled down to avoid oversubscribing cores.
     """
     logical = os.cpu_count() or 1
+    physical = psutil.cpu_count(logical=False) or logical
+
     if num_threads > 0:
         cv_threads = num_threads
-        ort_threads = num_threads
+        rec_intra = num_threads
+        det_intra = det_intra_threads if det_intra_threads > 0 else max(1, num_threads // max(1, det_workers))
     else:
-        cv_threads = logical
-        ort_threads = psutil.cpu_count(logical=False) or logical
+        if det_workers <= 1:
+            cv_threads = logical
+            det_intra = det_intra_threads if det_intra_threads > 0 else physical
+        else:
+            cv_threads = max(2, logical // det_workers)
+            det_intra = det_intra_threads if det_intra_threads > 0 else max(1, physical // det_workers)
+        rec_intra = physical
+
     cv2.setNumThreads(cv_threads)
-    return ort_threads
+    return det_intra, rec_intra
 
 
 def _session(path, num_threads):
@@ -37,8 +47,24 @@ def _session(path, num_threads):
 
 
 def load_models(cfg):
-    n = set_threads(cfg["num_threads"])
-    det_session = _session(cfg["models"]["detector"], n)
-    detector = Detector(cfg["models"]["detector"], cfg["det_input_size"], cfg["det_conf"], session=det_session)
-    embedder = Embedder(_session(cfg["models"]["recognizer"], n))
+    det_workers = max(1, int(cfg.get("det_workers", 1)))
+    det_intra_cfg = int(cfg.get("det_intra_threads", 0))
+    det_intra, rec_intra = set_threads(cfg["num_threads"], det_workers=det_workers, det_intra_threads=det_intra_cfg)
+
+    if det_workers == 1:
+        det_session = _session(cfg["models"]["detector"], det_intra)
+        detector = Detector(cfg["models"]["detector"], cfg["det_input_size"], cfg["det_conf"], session=det_session)
+    else:
+        detectors = [
+            Detector(
+                cfg["models"]["detector"],
+                cfg["det_input_size"],
+                cfg["det_conf"],
+                session=_session(cfg["models"]["detector"], det_intra),
+            )
+            for _ in range(det_workers)
+        ]
+        detector = DetectorPool(detectors)
+
+    embedder = Embedder(_session(cfg["models"]["recognizer"], rec_intra))
     return detector, embedder

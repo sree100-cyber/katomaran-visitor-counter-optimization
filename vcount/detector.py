@@ -96,3 +96,23 @@ class Detector:
         xywh = np.concatenate([boxes[:, :2], boxes[:, 2:] - boxes[:, :2]], axis=1)
         idx = cv2.dnn.NMSBoxes(xywh.tolist(), scores.tolist(), self.conf, self.nms_iou)
         return [Detection(boxes[i], float(scores[i]), kpss[i]) for i in np.array(idx).ravel()]
+
+
+class DetectorPool:
+    """Thread-safe pool of independent Detector instances (each owning an ORT session & canvas)."""
+
+    def __init__(self, detectors):
+        import queue
+
+        self._detectors = list(detectors)
+        self.workers = len(self._detectors)
+        self._pool = queue.Queue()
+        for d in self._detectors:
+            self._pool.put(d)
+
+    def detect(self, frame):
+        det = self._pool.get()
+        try:
+            return det.detect(frame)
+        finally:
+            self._pool.put(det)
